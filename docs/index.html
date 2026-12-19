@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LATTICE-ASM — 100% Pure x86-64 Assembly NIST FIPS 203 ML-KEM-768 &amp; 256-Bit AVX2 NTT</title>
+  <meta name="description" content="26.6 KB zero-libc pure x86-64 Assembly NIST FIPS 203 ML-KEM-768, 20.9x 256-bit AVX2 Montgomery NTT (4.98M pairs/sec), hardware rdtsc Dudect auditor (|t|=0.25-0.91), and live bilateral OpenSSL 3.6.5 interop by Jacob William Dishongh (@jdishongh3).">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareSourceCode",
+    "name": "lattice-asm",
+    "codeRepository": "https://github.com/jdishongh3/lattice-asm",
+    "programmingLanguage": "x86-64 Assembly",
+    "runtimePlatform": "Linux x86-64 (zero-libc static ELF64)",
+    "license": "https://opensource.org/licenses/MIT",
+    "author": {
+      "@type": "Person",
+      "name": "Jacob William Dishongh",
+      "url": "https://github.com/jdishongh3"
+    },
+    "description": "100% pure x86-64 Assembly NIST FIPS 203 ML-KEM-768 + FIPS 202 SHA3/SHAKE with 20.9x 256-bit AVX2 Montgomery NTT, constant-time FO implicit rejection, hardware rdtsc Dudect side-channel auditor, and live OpenSSL 3.6.5 bilateral interop."
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #060a10;
+      --surface: #0d1522;
+      --surface-2: #121e31;
+      --border: #1e324d;
+      --text: #e6eef8;
+      --muted: #8ea6c5;
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --violet: #a78bfa;
+      --rose: #f43f5e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.6; }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code, pre { font-family: var(--mono); }
+    code { background: rgba(16,185,129,0.10); border: 1px solid rgba(16,185,129,0.25); padding: 2px 6px; border-radius: 5px; font-size: 0.87em; overflow-wrap: anywhere; }
+
+    .nav { position: sticky; top: 0; z-index: 20; background: rgba(6,10,16,0.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
+    .nav-inner { max-width: 1180px; margin: 0 auto; padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-weight: 800; letter-spacing: 0.06em; color: var(--text); }
+    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 12px var(--emerald); }
+    .nav-links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.92rem; }
+    .nav-links a { color: var(--muted); font-weight: 600; }
+    .nav-links a.active, .nav-links a:hover { color: var(--cyan); text-decoration: none; }
+
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 36px 24px 72px; }
+    .hero {
+      background: radial-gradient(circle at 86% 14%, rgba(16,185,129,0.16), transparent 46%),
+                  radial-gradient(circle at 12% 88%, rgba(34,211,238,0.12), transparent 46%),
+                  var(--surface);
+      border: 1px solid var(--border); border-radius: 18px; padding: 38px 34px; margin-bottom: 26px;
+    }
+    .badge-row { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 16px; }
+    .badge { font-family: var(--mono); font-size: 0.75rem; font-weight: 700; letter-spacing: 0.04em; padding: 4px 10px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--cyan); }
+    .badge.emerald { color: #34d399; border-color: rgba(16,185,129,0.4); background: rgba(16,185,129,0.1); }
+    .badge.amber { color: var(--amber); border-color: rgba(245,158,11,0.4); background: rgba(245,158,11,0.1); }
+    .badge.violet { color: var(--violet); border-color: rgba(167,139,250,0.4); background: rgba(167,139,250,0.1); }
+    h1 { margin: 0 0 12px; font-size: clamp(1.9rem, 3.6vw, 2.8rem); line-height: 1.14; letter-spacing: -0.02em; }
+    .hero p { margin: 0 0 22px; color: var(--muted); max-width: 880px; font-size: 1.04rem; }
+    .cta-row { display: flex; gap: 12px; flex-wrap: wrap; }
+    .btn { display: inline-flex; align-items: center; gap: 8px; padding: 11px 18px; border-radius: 10px; font-weight: 700; font-size: 0.94rem; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); }
+    .btn:hover { border-color: var(--cyan); text-decoration: none; }
+    .btn.primary { background: linear-gradient(135deg, #059669, #0891b2); border-color: #34d399; color: #fff; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 14px; margin-bottom: 30px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+    .kpi-lbl { font-family: var(--mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .kpi-val { font-family: var(--mono); font-size: 1.35rem; font-weight: 800; color: var(--cyan); margin: 6px 0 3px; overflow-wrap: anywhere; }
+    .kpi-val.emerald { color: #34d399; }
+    .kpi-val.amber { color: var(--amber); }
+    .kpi-sub { font-size: 0.77rem; color: var(--muted); }
+
+    h2 { font-size: 1.4rem; margin: 34px 0 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 18px; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
+    .card h3 { margin: 0 0 8px; font-size: 1.08rem; }
+    .card p { margin: 0 0 12px; color: var(--muted); font-size: 0.93rem; }
+    .pill-list { display: flex; flex-wrap: wrap; gap: 6px; }
+    .pill { font-family: var(--mono); font-size: 0.74rem; padding: 3px 8px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--border); color: var(--text); }
+
+    .tbl-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { padding: 11px 14px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { font-family: var(--mono); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: var(--surface-2); }
+    tr:last-child td { border-bottom: none; }
+    .num { font-family: var(--mono); text-align: right; }
+    .ok { color: #34d399; font-weight: 800; font-family: var(--mono); }
+
+    pre { background: #04070d; border: 1px solid var(--border); border-radius: 12px; padding: 18px; overflow-x: auto; font-size: 0.84rem; line-height: 1.5; color: #dbeafe; }
+
+    footer { margin-top: 48px; padding-top: 22px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; font-size: 0.85rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <div class="brand"><span class="brand-dot"></span> LATTICE-ASM</div>
+      <div class="nav-links">
+        <a href="index.html" class="active">Overview</a>
+        <a href="lab.html">ML-KEM &amp; AVX2 Studio</a>
+        <a href="report.html">Interop &amp; Dudect Report</a>
+        <a href="https://github.com/jdishongh3/lattice-asm">GitHub Repo</a>
+        <a href="https://github.com/jdishongh3">@jdishongh3</a>
+      </div>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <section class="hero">
+      <div class="badge-row">
+        <span class="badge">100.0% PURE x86-64 ASSEMBLY</span>
+        <span class="badge emerald">NIST FIPS 203 ML-KEM-768 + FIPS 202</span>
+        <span class="badge amber">20.9x AVX2 NTT · 4.98M PAIRS/SEC</span>
+        <span class="badge violet">OPENSSL 3.6.5 &amp; GO INTEROP VERIFIED</span>
+      </div>
+      <h1>Bare-Metal Post-Quantum <code>ML-KEM-768</code>, 256-Bit AVX2 Montgomery NTT &amp; Hardware <code>rdtsc</code> Dudect Auditor</h1>
+      <p>
+        <strong><code>lattice-asm</code></strong> implements the complete final <strong>NIST FIPS 203 <code>ML-KEM-768</code></strong>
+        post-quantum Key Encapsulation Mechanism and <strong>NIST FIPS 202 <code>SHA3</code>/<code>SHAKE</code></strong> from scratch in
+        <strong>4,933 lines of pure x86-64 Assembly</strong> — compiling to a <strong>26.6 KB</strong> zero-libc static Linux binary with
+        <strong>zero <code>div</code>/<code>idiv</code> instructions</strong>, <strong>20.9× AVX2 NTT acceleration</strong>, live bilateral
+        <strong>OpenSSL 3.6.5</strong> interoperability, and a built-in Welch's t-test side-channel auditor (<code>|t| = 0.25–0.91</code>).
+      </p>
+      <div class="cta-row">
+        <a class="btn primary" href="lab.html">Launch ML-KEM &amp; AVX2 Studio</a>
+        <a class="btn" href="report.html">Read Interop, SIMD &amp; Dudect Report</a>
+        <a class="btn" href="https://github.com/jdishongh3/lattice-asm">Browse Pure Assembly Source</a>
+      </div>
+    </section>
+
+    <section class="kpi-grid" aria-label="Verified Post-Quantum Telemetry">
+      <div class="kpi">
+        <div class="kpi-lbl">Static Binary</div>
+        <div class="kpi-val">26.6 KB</div>
+        <div class="kpi-sub">27,240 B · 0 libc · 0 RWX</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">AVX2 NTT Speedup</div>
+        <div class="kpi-val emerald">20.90x</div>
+        <div class="kpi-sub">761 cyc/pair · 4.98M/s</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">ML-KEM KeyGen</div>
+        <div class="kpi-val">61.7 us</div>
+        <div class="kpi-sub">16,195 ops/sec · AVX2</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">ML-KEM Decaps</div>
+        <div class="kpi-val amber">73.3 us</div>
+        <div class="kpi-sub">13,642 ops/sec · CT FO</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">Dudect |t|-stat</div>
+        <div class="kpi-val emerald">0.25-0.91</div>
+        <div class="kpi-sub">&lt; 4.50 CT threshold</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">OpenSSL &amp; KAT</div>
+        <div class="kpi-val emerald">10 / 10</div>
+        <div class="kpi-sub">Bilateral exact · 0 div</div>
+      </div>
+    </section>
+
+    <h2>Three Post-Quantum Bare-Metal Pillars</h2>
+    <div class="grid-3">
+      <article class="card">
+        <h3>1. Complete NIST FIPS 203 &amp; 202 Core</h3>
+        <p>
+          Full <code>Keccak-f[1600]</code> (<code>SHA3-256</code>, <code>SHA3-512</code>, streaming <code>SHAKE128</code>, <code>SHAKE256</code>)
+          plus <code>ML-KEM-768</code> with final FIPS 203 <code>G(d || 0x03)</code> domain separation, mandatory §7.2 encapsulation-key
+          modulus validation (<code>0 &lt;= c &lt; 3329</code>), and division-free constant-time <code>Compress_d</code> (<code>M=20642679 &gt;&gt; 36</code>).
+        </p>
+        <div class="pill-list">
+          <span class="pill">FIPS 203 Final</span>
+          <span class="pill">§7.2 ek check</span>
+          <span class="pill">OpenSSL 3.6.5</span>
+          <span class="pill">Go crypto/mlkem</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <h3>2. All-7-Layer 256-Bit AVX2 Montgomery NTT</h3>
+        <p>
+          CPUID + <code>XGETBV</code>-gated 16-lane AVX2 arithmetic executes 5-instruction Montgomery multiplication
+          (<code>vpmullw</code>/<code>vpmulhw</code>/<code>vpsubw</code>) and 4-instruction Barrett reduction across all 7 NTT &amp; InvNTT
+          layers (including <code>vperm2i128</code>/<code>vpunpcklqdq</code>/<code>vpshufd</code> shuffles), matching Scalar bit-for-bit.
+        </p>
+        <div class="pill-list">
+          <span class="pill">5-insn MontMul</span>
+          <span class="pill">761 cyc/pair</span>
+          <span class="pill">20.90x speedup</span>
+          <span class="pill">Bit-exact parity</span>
+        </div>
+      </article>
+
+      <article class="card">
+        <h3>3. Constant-Time FO, Vault &amp; Dudect Auditor</h3>
+        <p>
+          Branchless FO implicit rejection (<code>ct_mem_eq_mask</code> + <code>ct_cmov_bytes</code>), CI-verified <code>0</code>
+          <code>div</code>/<code>idiv</code> opcodes, <code>mlock</code>/<code>MADV_DONTDUMP</code>/<code>PR_SET_DUMPABLE=0</code> RAM vault
+          zeroization, and an embedded <code>rdtsc</code> Welch's t-test proving timing indistinguishability.
+        </p>
+        <div class="pill-list">
+          <span class="pill">0 div/idiv</span>
+          <span class="pill">Dudect |t|=0.25</span>
+          <span class="pill">mlock/DONTDUMP</span>
+          <span class="pill">rep stosb wipe</span>
+        </div>
+      </article>
+    </div>
+
+    <h2>Measured End-to-End Performance &amp; Interop Matrix</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Operation / Verification</th>
+            <th class="num">Latency</th>
+            <th class="num">Throughput</th>
+            <th class="num">Hardware Cycles</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>NTT + InvNTT</code> (Scalar Reference, 20k pairs)</td>
+            <td class="num">4.20 us</td>
+            <td class="num">238,227 pairs/s</td>
+            <td class="num">15,920 cyc/pair</td>
+            <td class="ok">BASELINE (1.00x)</td>
+          </tr>
+          <tr>
+            <td><code>NTT + InvNTT</code> (256-Bit AVX2, 20k pairs)</td>
+            <td class="num">0.20 us</td>
+            <td class="num">4,979,809 pairs/s</td>
+            <td class="num">761 cyc/pair</td>
+            <td class="ok">20.90x BIT-EXACT</td>
+          </tr>
+          <tr>
+            <td><code>ML-KEM-768 KeyGen</code> (Full FIPS 203 Alg 16)</td>
+            <td class="num">61.74 us</td>
+            <td class="num">16,195 ops/s</td>
+            <td class="num">234,179 cyc/op</td>
+            <td class="ok">KAT + INTEROP PASS</td>
+          </tr>
+          <tr>
+            <td><code>ML-KEM-768 Encaps</code> (Full FIPS 203 Alg 17 + §7.2)</td>
+            <td class="num">70.24 us</td>
+            <td class="num">14,236 ops/s</td>
+            <td class="num">266,395 cyc/op</td>
+            <td class="ok">KAT + INTEROP PASS</td>
+          </tr>
+          <tr>
+            <td><code>ML-KEM-768 Decaps</code> (Full Branchless FO Alg 18)</td>
+            <td class="num">73.30 us</td>
+            <td class="num">13,642 ops/s</td>
+            <td class="num">277,998 cyc/op</td>
+            <td class="ok">DUDECT |t|=0.25-0.91</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Live Bilateral OpenSSL 3.6.5 Interoperability Proof</h2>
+    <pre><code>$ make lattice &amp;&amp; make audit-ct &amp;&amp; make interop-openssl
+PASS: Zero variable-time div/idiv instructions across all crypto primitives!
+PASS [Dir 1]: lattice-asm KeyGen -&gt; OpenSSL Encaps -&gt; lattice-asm Decaps == EXACT MATCH!
+PASS [Dir 2]: OpenSSL KeyGen -&gt; lattice-asm Encaps -&gt; OpenSSL Decaps == EXACT MATCH!</code></pre>
+
+    <footer>
+      <div>Built by <strong>Jacob William Dishongh</strong> (<a href="https://github.com/jdishongh3">@jdishongh3</a>) · Layer 3 of the 16-Layer Vertical Security Architecture</div>
+      <div><a href="lab.html">ML-KEM &amp; AVX2 Studio</a> · <a href="report.html">Interop &amp; Dudect Report</a> · <a href="https://github.com/jdishongh3/lattice-asm">MIT License</a></div>
+    </footer>
+  </main>
+</body>
+</html>

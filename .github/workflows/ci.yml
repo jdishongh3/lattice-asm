@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  verify-lattice-asm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Assemble 100% Pure x86-64 Assembly Static ELF64
+        run: |
+          as --version | head -n 1
+          make lattice
+          stat -c '%s bytes' lattice
+          readelf -SW lattice
+
+      - name: Audit Static ELF64 Posture & Zero Variable-Time Division Opcodes
+        run: |
+          make verify-elf
+          make audit-ct
+
+      - name: Run CPUID, Official NIST FIPS 203 KAT, 10/10 Chaos Suite & AVX2 Benchmark
+        run: |
+          ./lattice cpuid
+          ./lattice kat
+          ./lattice chaos
+          ./lattice bench
+
+      - name: Live Bilateral Interop with Go Standard Library crypto/mlkem (FIPS 203)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Run Bilateral lattice-asm <-> Go crypto/mlkem Cross-Verification
+        run: |
+          TMPD=$(mktemp -d)
+          cat << 'EOF' > "$TMPD/interop.go"
+          package main
+          import (
+              "bytes"
+              "crypto/mlkem"
+              "fmt"
+              "os"
+              "os/exec"
+              "path/filepath"
+          )
+          func main() {
+              dir := os.Args[1]
+              bin := os.Args[2]
+              // Dir 1: lattice-asm KeyGen -> Go Encaps -> lattice-asm Decaps
+              ekPath := filepath.Join(dir, "ek1.bin")
+              dkPath := filepath.Join(dir, "dk1.bin")
+              ctPath := filepath.Join(dir, "ct1.bin")
+              ssPath := filepath.Join(dir, "ss1.bin")
+              if out, err := exec.Command(bin, "keygen", ekPath, dkPath).CombinedOutput(); err != nil {
+                  panic(string(out) + err.Error())
+              }
+              ekBytes, _ := os.ReadFile(ekPath)
+              ek, err := mlkem.NewEncapsulationKey768(ekBytes)
+              if err != nil { panic(err) }
+              ssGo, ctGo := ek.Encapsulate()
+              os.WriteFile(ctPath, ctGo, 0600)
+              if out, err := exec.Command(bin, "decaps", dkPath, ctPath, ssPath).CombinedOutput(); err != nil {
+                  panic(string(out) + err.Error())
+              }
+              ssLat, _ := os.ReadFile(ssPath)
+              if !bytes.Equal(ssGo, ssLat) { panic("Dir 1 shared secret mismatch!") }
+              fmt.Printf("PASS [Dir 1]: lattice-asm KeyGen -> Go crypto/mlkem Encaps -> lattice-asm Decaps (K=%x...)\n", ssGo[:8])
+
+              // Dir 2: Go KeyGen -> lattice-asm Encaps -> Go Decaps
+              dkGo, err := mlkem.GenerateKey768()
+              if err != nil { panic(err) }
+              ek2Path := filepath.Join(dir, "ek2.bin")
+              ct2Path := filepath.Join(dir, "ct2.bin")
+              ss2Path := filepath.Join(dir, "ss2.bin")
+              os.WriteFile(ek2Path, dkGo.EncapsulationKey().Bytes(), 0600)
+              if out, err := exec.Command(bin, "encaps", ek2Path, ct2Path, ss2Path).CombinedOutput(); err != nil {
+                  panic(string(out) + err.Error())
+              }
+              ct2, _ := os.ReadFile(ct2Path)
+              ss2Lat, _ := os.ReadFile(ss2Path)
+              ss2Go, err := dkGo.Decapsulate(ct2)
+              if err != nil { panic(err) }
+              if !bytes.Equal(ss2Go, ss2Lat) { panic("Dir 2 shared secret mismatch!") }
+              fmt.Printf("PASS [Dir 2]: Go crypto/mlkem KeyGen -> lattice-asm Encaps -> Go crypto/mlkem Decaps (K=%x...)\n", ss2Go[:8])
+          }
+          EOF
+          go run "$TMPD/interop.go" "$TMPD" "$(pwd)/lattice"
+          rm -rf "$TMPD"

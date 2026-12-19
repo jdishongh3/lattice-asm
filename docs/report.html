@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interop, AVX2 Benchmark &amp; Dudect Report — LATTICE-ASM</title>
+  <meta name="description" content="Measured 20.90x 256-bit AVX2 NTT speedup, 61.7-73.3 us ML-KEM-768 latencies, live OpenSSL 3.6.5 bilateral interop, and hardware rdtsc Welch's t-test (|t|=0.25-0.91) for lattice-asm.">
+  <style>
+    :root {
+      --bg: #060a10;
+      --surface: #0d1522;
+      --surface-2: #121e31;
+      --border: #1e324d;
+      --text: #e6eef8;
+      --muted: #8ea6c5;
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --violet: #a78bfa;
+      --rose: #f43f5e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.6; }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { font-family: var(--mono); background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.25); padding: 2px 6px; border-radius: 5px; font-size: 0.85em; overflow-wrap: anywhere; }
+
+    .nav { position: sticky; top: 0; z-index: 20; background: rgba(6,10,16,0.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
+    .nav-inner { max-width: 1180px; margin: 0 auto; padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-weight: 800; letter-spacing: 0.06em; color: var(--text); }
+    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 12px var(--emerald); }
+    .nav-links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.92rem; }
+    .nav-links a { color: var(--muted); font-weight: 600; }
+    .nav-links a.active, .nav-links a:hover { color: var(--cyan); text-decoration: none; }
+
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 34px 24px 72px; }
+    h1 { margin: 0 0 8px; font-size: clamp(1.75rem, 3.1vw, 2.38rem); }
+    .lead { color: var(--muted); margin: 0 0 24px; max-width: 880px; }
+    h2 { font-size: 1.35rem; margin: 34px 0 14px; }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 14px; margin-bottom: 28px; }
+    .kpi { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 16px; }
+    .kpi-lbl { font-family: var(--mono); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
+    .kpi-val { font-family: var(--mono); font-size: 1.3rem; font-weight: 800; color: var(--cyan); margin: 6px 0 3px; overflow-wrap: anywhere; }
+    .kpi-val.emerald { color: #34d399; }
+    .kpi-val.amber { color: var(--amber); }
+    .kpi-sub { font-size: 0.77rem; color: var(--muted); }
+
+    .chart-card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; margin-bottom: 24px; }
+    .chart-card h3 { margin: 0 0 6px; font-size: 1.06rem; }
+    .chart-card p { margin: 0 0 16px; color: var(--muted); font-size: 0.9rem; }
+    svg { width: 100%; height: auto; display: block; }
+
+    .tbl-wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); margin-bottom: 24px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.87rem; }
+    th, td { padding: 11px 14px; border-bottom: 1px solid var(--border); text-align: left; }
+    th { font-family: var(--mono); font-size: 0.75rem; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: var(--surface-2); }
+    tr:last-child td { border-bottom: none; }
+    .pass { font-family: var(--mono); font-weight: 800; color: #34d399; }
+    .mono { font-family: var(--mono); overflow-wrap: anywhere; }
+
+    footer { margin-top: 46px; padding-top: 20px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; font-size: 0.85rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <div class="brand"><span class="brand-dot"></span> LATTICE-ASM</div>
+      <div class="nav-links">
+        <a href="index.html">Overview</a>
+        <a href="lab.html">ML-KEM &amp; AVX2 Studio</a>
+        <a href="report.html" class="active">Interop &amp; Dudect Report</a>
+        <a href="https://github.com/jdishongh3/lattice-asm">GitHub Repo</a>
+        <a href="https://github.com/jdishongh3">@jdishongh3</a>
+      </div>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <h1>Empirical FIPS 203 Interop, 256-Bit AVX2 NTT &amp; Dudect Report</h1>
+    <p class="lead">
+      Measured directly from the stripped <code>27,240</code>-byte zero-libc <code>./lattice</code> static ELF64 binary on Linux x86-64
+      with serialized <code>lfence; rdtsc</code>, <code>CLOCK_MONOTONIC</code>, <code>objdump</code> opcode auditing, and live bilateral
+      <strong>OpenSSL 3.6.5</strong> + <strong>Go <code>crypto/mlkem</code></strong> cross-verification.
+    </p>
+
+    <section class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-lbl">Verification Suite</div>
+        <div class="kpi-val emerald">10 / 10</div>
+        <div class="kpi-sub">LAT-01..LAT-10 live pass</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">AVX2 NTT Rate</div>
+        <div class="kpi-val">4.98M / s</div>
+        <div class="kpi-sub">761 cyc/pair · 20.90x</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">ML-KEM KeyGen</div>
+        <div class="kpi-val emerald">61.74 us</div>
+        <div class="kpi-sub">16,195 ops/s · 234k cyc</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">ML-KEM Decaps</div>
+        <div class="kpi-val amber">73.30 us</div>
+        <div class="kpi-sub">13,642 ops/s · 278k cyc</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">Dudect Welch |t|</div>
+        <div class="kpi-val emerald">0.25-0.91</div>
+        <div class="kpi-sub">Valid vs Tampered CT</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">Crypto div/idiv</div>
+        <div class="kpi-val">0 Opcodes</div>
+        <div class="kpi-sub">objdump verified in CI</div>
+      </div>
+    </section>
+
+    <div class="chart-card">
+      <h3>256-Bit AVX2 vs Scalar NTT+InvNTT Throughput (20,000 Pairs, Bit-Exact 256-Coeff Parity)</h3>
+      <p>All 7 Cooley-Tukey &amp; Gentleman-Sande layers run 16-wide in <code>ymm</code> registers via 5-instruction Montgomery multiplication (<code>vpmullw</code>/<code>vpmulhw</code>/<code>vpsubw</code>).</p>
+      <svg viewBox="0 0 920 220" role="img" aria-label="Scalar vs AVX2 NTT throughput chart">
+        <rect x="0" y="0" width="920" height="220" rx="10" fill="#080f1a"/>
+        <line x1="210" y1="30" x2="210" y2="170" stroke="#243857" stroke-width="1.5"/>
+        <line x1="340" y1="30" x2="340" y2="170" stroke="#16253c" stroke-dasharray="4 4"/>
+        <line x1="470" y1="30" x2="470" y2="170" stroke="#16253c" stroke-dasharray="4 4"/>
+        <line x1="600" y1="30" x2="600" y2="170" stroke="#16253c" stroke-dasharray="4 4"/>
+        <line x1="730" y1="30" x2="730" y2="170" stroke="#16253c" stroke-dasharray="4 4"/>
+        <line x1="860" y1="30" x2="860" y2="170" stroke="#16253c" stroke-dasharray="4 4"/>
+
+        <!-- Scale: 0 .. 5,000,000 pairs/s across 650px -> 130px per 1M -->
+        <text x="210" y="194" fill="#8ea6c5" font-family="monospace" font-size="12" text-anchor="middle">0</text>
+        <text x="340" y="194" fill="#8ea6c5" font-family="monospace" font-size="12" text-anchor="middle">1.0M/s</text>
+        <text x="470" y="194" fill="#8ea6c5" font-family="monospace" font-size="12" text-anchor="middle">2.0M/s</text>
+        <text x="600" y="194" fill="#8ea6c5" font-family="monospace" font-size="12" text-anchor="middle">3.0M/s</text>
+        <text x="730" y="194" fill="#8ea6c5" font-family="monospace" font-size="12" text-anchor="middle">4.0M/s</text>
+        <text x="860" y="194" fill="#8ea6c5" font-family="monospace" font-size="12" text-anchor="middle">5.0M/s</text>
+
+        <!-- Scalar: 238,227 pairs/s -> 31px -->
+        <text x="196" y="74" fill="#e6eef8" font-family="monospace" font-size="13" font-weight="700" text-anchor="end">Scalar NTT+InvNTT</text>
+        <rect x="210" y="52" width="31" height="34" rx="5" fill="#64748b"/>
+        <text x="252" y="74" fill="#cbd5e1" font-family="monospace" font-size="12.5" font-weight="700">238,227 pairs/s · 15,920 cyc/pair · 1.00x</text>
+
+        <!-- AVX2: 4,979,809 pairs/s -> 647px -->
+        <text x="196" y="138" fill="#e6eef8" font-family="monospace" font-size="13" font-weight="700" text-anchor="end">256-Bit AVX2 NTT</text>
+        <rect x="210" y="116" width="647" height="34" rx="5" fill="#10b981"/>
+        <text x="533" y="138" fill="#03130e" font-family="monospace" font-size="13" font-weight="800" text-anchor="middle">4,979,809 pairs/s · 761 cyc/pair · 20.90x SPEEDUP</text>
+      </svg>
+    </div>
+
+    <div class="chart-card">
+      <h3>Constant-Time ML-KEM-768 Fujisaki-Okamoto Decapsulation Pipeline (Zero Secret Branches)</h3>
+      <p>Every decapsulation always computes BOTH candidate key <code>K'</code> and implicit rejection key <code>K_bar = SHAKE256(z || c)</code>, re-encrypts <code>c'</code>, and selects via branchless bitmasks — yielding Welch's <code>|t| = 0.25–0.91</code>.</p>
+      <svg viewBox="0 0 920 215" role="img" aria-label="Constant-time FO decapsulation flow diagram">
+        <defs>
+          <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" fill="#22d3ee"/>
+          </marker>
+        </defs>
+        <rect x="0" y="0" width="920" height="215" rx="10" fill="#080f1a"/>
+
+        <rect x="20" y="24" width="185" height="72" rx="10" fill="#121e31" stroke="#22d3ee" stroke-width="1.5"/>
+        <text x="112" y="50" fill="#22d3ee" font-family="monospace" font-size="12.5" font-weight="700" text-anchor="middle">1. K-PKE.Decrypt</text>
+        <text x="112" y="70" fill="#cbd5e1" font-family="monospace" font-size="11" text-anchor="middle">AVX2 NTT + InvNTT</text>
+        <text x="112" y="85" fill="#8ea6c5" font-family="monospace" font-size="10.5" text-anchor="middle">m' = Compress_1(mp)</text>
+
+        <line x1="205" y1="60" x2="248" y2="60" stroke="#22d3ee" stroke-width="2" marker-end="url(#arr)"/>
+
+        <rect x="254" y="24" width="195" height="72" rx="10" fill="#121e31" stroke="#10b981" stroke-width="1.5"/>
+        <text x="351" y="50" fill="#34d399" font-family="monospace" font-size="12.5" font-weight="700" text-anchor="middle">2. G(m' || H(ek))</text>
+        <text x="351" y="70" fill="#cbd5e1" font-family="monospace" font-size="11" text-anchor="middle">SHA3-512 -&gt; (K', r')</text>
+        <text x="351" y="85" fill="#8ea6c5" font-family="monospace" font-size="10.5" text-anchor="middle">c' = K-PKE.Enc(ek,m',r')</text>
+
+        <line x1="449" y1="60" x2="492" y2="60" stroke="#22d3ee" stroke-width="2" marker-end="url(#arr)"/>
+
+        <rect x="498" y="24" width="185" height="72" rx="10" fill="#121e31" stroke="#f59e0b" stroke-width="1.5"/>
+        <text x="590" y="50" fill="#f59e0b" font-family="monospace" font-size="12.5" font-weight="700" text-anchor="middle">3. ct_mem_eq_mask</text>
+        <text x="590" y="70" fill="#cbd5e1" font-family="monospace" font-size="11" text-anchor="middle">OR-scan 1088B (c==c')</text>
+        <text x="590" y="85" fill="#8ea6c5" font-family="monospace" font-size="10.5" text-anchor="middle">0xFF eq / 0x00 tamper</text>
+
+        <line x1="683" y1="60" x2="726" y2="60" stroke="#22d3ee" stroke-width="2" marker-end="url(#arr)"/>
+
+        <rect x="732" y="24" width="168" height="72" rx="10" fill="#121e31" stroke="#a78bfa" stroke-width="1.5"/>
+        <text x="816" y="50" fill="#a78bfa" font-family="monospace" font-size="12.5" font-weight="700" text-anchor="middle">4. ct_cmov_bytes</text>
+        <text x="816" y="70" fill="#cbd5e1" font-family="monospace" font-size="11" text-anchor="middle">K'&amp;m | K_bar&amp;~m</text>
+        <text x="816" y="85" fill="#8ea6c5" font-family="monospace" font-size="10.5" text-anchor="middle">ct_zeroize(2368B)</text>
+
+        <!-- Bottom lane: parallel K_bar + Dudect -->
+        <rect x="254" y="122" width="235" height="68" rx="10" fill="#121e31" stroke="#f43f5e" stroke-width="1.5"/>
+        <text x="371" y="148" fill="#fda4af" font-family="monospace" font-size="12.5" font-weight="700" text-anchor="middle">Unconditional J(z || c)</text>
+        <text x="371" y="168" fill="#cbd5e1" font-family="monospace" font-size="11" text-anchor="middle">K_bar = SHAKE256(z||c, 32)</text>
+
+        <line x1="489" y1="156" x2="816" y2="156" stroke="#a78bfa" stroke-width="1.5" stroke-dasharray="5 4"/>
+        <line x1="816" y1="156" x2="816" y2="100" stroke="#a78bfa" stroke-width="1.5" marker-end="url(#arr)"/>
+
+        <rect x="20" y="122" width="210" height="68" rx="10" fill="#0d1f1a" stroke="#10b981" stroke-width="1.5"/>
+        <text x="125" y="148" fill="#34d399" font-family="monospace" font-size="12" font-weight="700" text-anchor="middle">Dudect RDTSC Result</text>
+        <text x="125" y="168" fill="#cbd5e1" font-family="monospace" font-size="11" text-anchor="middle">|t| = 0.25-0.91 (&lt; 4.50)</text>
+      </svg>
+    </div>
+
+    <h2>Cross-Verified NIST FIPS 203 KAT (OpenSSL 3.6.5 == Go <code>crypto/mlkem</code> == <code>lattice-asm</code>)</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Artifact (seed d=00..1f, z=20..3f, m=40..5f)</th>
+            <th>Verified 256-Bit Hex Value</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>SHA3-256(ek)</code> (1,184 B)</td>
+            <td class="mono">a24e16d8f8f9383a95b77050f4d9fd2f5733eec1d63ef3c23ebf9918173669a7</td>
+            <td class="pass">EXACT</td>
+          </tr>
+          <tr>
+            <td><code>SHA3-256(ct)</code> (1,088 B)</td>
+            <td class="mono">b4cfbd24cef67afd3764276c6980e0f88f8e9ca57f59b7f12fe1a9c1e72f4710</td>
+            <td class="pass">EXACT</td>
+          </tr>
+          <tr>
+            <td>Valid Shared Secret <code>K</code> (32 B)</td>
+            <td class="mono">9cddd089ffe70e3996e76f7c8d06746df34d07e8657bc0fcf2bb0e1c3084aea1</td>
+            <td class="pass">EXACT</td>
+          </tr>
+          <tr>
+            <td>FO Implicit Reject <code>K_bar</code> (<code>ct[0]^=1</code>)</td>
+            <td class="mono">dcfc80c6db46ff7028e3a4398651c063ae7a42c107a6dc8cb07141861698ab92</td>
+            <td class="pass">EXACT</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <h2>Complete 10 / 10 Live Verification Matrix (<code>./lattice chaos</code>)</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>Domain</th>
+            <th>Live Cryptographic &amp; Security Assertion</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td class="mono">LAT-01</td><td>NIST FIPS 202</td><td>Official KAT vectors for <code>SHA3-256</code>, <code>SHA3-512</code>, <code>SHAKE128</code>, and <code>SHAKE256</code> match bit-for-bit</td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-02</td><td>256-Bit AVX2 NTT</td><td><code>Scalar == AVX2</code> bit-exact on all 256 <code>int16_t</code> coeffs for both forward NTT &amp; InvNTT + ring roundtrip</td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-03</td><td>NIST FIPS 203 KAT</td><td>Deterministic <code>ML-KEM-768</code> <code>ek</code>, <code>ct</code>, <code>K</code> exact match vs OpenSSL 3.6.5 &amp; Go <code>crypto/mlkem</code></td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-04</td><td>Live CSPRNG</td><td>16 independent random keypairs via raw <code>SYS_getrandom(318)</code> complete full roundtrip</td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-05</td><td>FIPS 203 §7.2</td><td>Malformed encapsulation keys with 12-bit coeff <code>3329</code> &amp; <code>4095</code> deterministically rejected (<code>-1</code>)</td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-06</td><td>FO Implicit Reject</td><td>1-bit ciphertext flip produces exact <code>K_bar = SHAKE256(z || c_bad)</code> KAT &amp; <code>!= K</code></td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-07</td><td><code>dk</code> Integrity</td><td>1-bit tamper in stored <code>H(ek)</code> triggers re-encryption mismatch &amp; safe implicit rejection</td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-08</td><td>Dudect Side-Channel</td><td>Hardware <code>rdtsc</code> Welch's t-test on Valid vs Tampered CT Decaps: <code>|t| = 0.25–0.91 &lt; 4.50</code></td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-09</td><td>RAM Key Vault</td><td><code>PR_SET_DUMPABLE=0</code>, <code>mmap</code>, <code>MADV_DONTDUMP</code>, <code>mlock</code>, and verified 4096-byte <code>rep stosb</code> wipe</td><td class="pass">PASS</td></tr>
+          <tr><td class="mono">LAT-10</td><td>CPUID &amp; Branchless</td><td><code>CPUID</code>+<code>XGETBV</code> AVX2 verification &amp; 1-bit edge cases on <code>ct_mem_eq_mask</code> / <code>ct_cmov_bytes</code></td><td class="pass">PASS</td></tr>
+        </tbody>
+      </table>
+    </div>
+
+    <footer>
+      <div>LATTICE-ASM Empirical Report · <strong>Jacob William Dishongh</strong> (<a href="https://github.com/jdishongh3">@jdishongh3</a>)</div>
+      <div><a href="index.html">Overview</a> · <a href="lab.html">ML-KEM &amp; AVX2 Studio</a> · <a href="https://github.com/jdishongh3/lattice-asm">GitHub</a></div>
+    </footer>
+  </main>
+</body>
+</html>

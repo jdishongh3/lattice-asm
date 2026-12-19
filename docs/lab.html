@@ -1,0 +1,362 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Interactive ML-KEM-768, 256-Bit AVX2 NTT &amp; Dudect Studio — LATTICE-ASM</title>
+  <meta name="description" content="Interactive browser studio modeling lattice-asm's NIST FIPS 203 ML-KEM-768 FO implicit rejection, 5-instruction AVX2 Montgomery butterfly arithmetic, division-free Compress_d, and Dudect Welch's t-test.">
+  <style>
+    :root {
+      --bg: #060a10;
+      --surface: #0d1522;
+      --surface-2: #121e31;
+      --border: #1e324d;
+      --text: #e6eef8;
+      --muted: #8ea6c5;
+      --cyan: #22d3ee;
+      --emerald: #10b981;
+      --amber: #f59e0b;
+      --violet: #a78bfa;
+      --rose: #f43f5e;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.55; }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    code { font-family: var(--mono); background: rgba(16,185,129,0.1); border: 1px solid rgba(16,185,129,0.25); padding: 2px 6px; border-radius: 5px; font-size: 0.85em; overflow-wrap: anywhere; }
+
+    .nav { position: sticky; top: 0; z-index: 20; background: rgba(6,10,16,0.92); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
+    .nav-inner { max-width: 1180px; margin: 0 auto; padding: 14px 24px; display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    .brand { display: flex; align-items: center; gap: 10px; font-family: var(--mono); font-weight: 800; letter-spacing: 0.06em; color: var(--text); }
+    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--emerald); box-shadow: 0 0 12px var(--emerald); }
+    .nav-links { display: flex; gap: 18px; flex-wrap: wrap; font-size: 0.92rem; }
+    .nav-links a { color: var(--muted); font-weight: 600; }
+    .nav-links a.active, .nav-links a:hover { color: var(--cyan); text-decoration: none; }
+
+    .wrap { max-width: 1180px; margin: 0 auto; padding: 30px 24px 72px; }
+    h1 { margin: 0 0 8px; font-size: clamp(1.7rem, 3vw, 2.3rem); }
+    .lead { margin: 0 0 22px; color: var(--muted); max-width: 880px; }
+
+    .tabs { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 20px; }
+    .tab-btn { font-family: var(--mono); font-size: 0.86rem; font-weight: 700; padding: 10px 16px; border-radius: 10px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); cursor: pointer; }
+    .tab-btn.active { background: rgba(16,185,129,0.16); border-color: var(--emerald); color: #34d399; }
+    .panel { display: none; }
+    .panel.active { display: block; }
+
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; margin-bottom: 18px; }
+    .card h2 { margin: 0 0 8px; font-size: 1.2rem; }
+    .card p { margin: 0 0 14px; color: var(--muted); font-size: 0.92rem; }
+
+    .preset-row { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 16px; }
+    .pbtn { font-family: var(--mono); font-size: 0.8rem; font-weight: 700; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); cursor: pointer; }
+    .pbtn:hover { border-color: var(--cyan); color: var(--cyan); }
+    .pbtn.good { border-color: rgba(16,185,129,0.5); color: #6ee7b7; }
+    .pbtn.danger { border-color: rgba(244,63,94,0.5); color: #fda4af; }
+
+    .trace-box { background: #04070d; border: 1px solid var(--border); border-radius: 12px; padding: 16px; font-family: var(--mono); font-size: 0.83rem; line-height: 1.55; white-space: pre-wrap; color: #dbeafe; overflow-x: auto; }
+    .ctrl-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr)); gap: 12px; margin-bottom: 16px; }
+    .ctrl { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; }
+    .ctrl label { display: block; font-family: var(--mono); font-size: 0.74rem; color: var(--muted); margin-bottom: 6px; text-transform: uppercase; }
+    .ctrl input, .ctrl select { width: 100%; background: #04070d; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; font-family: var(--mono); font-size: 0.88rem; }
+
+    .stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; margin-bottom: 14px; }
+    .stat { background: #050a12; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; font-family: var(--mono); }
+    .stat-lbl { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; }
+    .stat-val { font-size: 1.05rem; font-weight: 800; color: var(--cyan); margin-top: 4px; overflow-wrap: anywhere; }
+    .stat-val.emerald { color: #34d399; }
+    .stat-val.amber { color: var(--amber); }
+
+    footer { margin-top: 46px; padding-top: 20px; border-top: 1px solid var(--border); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; font-size: 0.85rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <nav class="nav">
+    <div class="nav-inner">
+      <div class="brand"><span class="brand-dot"></span> LATTICE-ASM</div>
+      <div class="nav-links">
+        <a href="index.html">Overview</a>
+        <a href="lab.html" class="active">ML-KEM &amp; AVX2 Studio</a>
+        <a href="report.html">Interop &amp; Dudect Report</a>
+        <a href="https://github.com/jdishongh3/lattice-asm">GitHub Repo</a>
+        <a href="https://github.com/jdishongh3">@jdishongh3</a>
+      </div>
+    </div>
+  </nav>
+
+  <main class="wrap">
+    <h1>Interactive <code>ML-KEM-768</code>, 256-Bit AVX2 NTT &amp; Dudect Studio</h1>
+    <p class="lead">
+      Inspect exact bit-level mirrors of <code>lattice-asm</code>'s pure x86-64 Assembly cryptographic engines: NIST FIPS 203 FO implicit
+      rejection &amp; §7.2 key checks (<code>src/mlkem.s</code>), 5-instruction AVX2 Montgomery butterflies (<code>src/ntt.s</code>),
+      and division-free <code>Compress_d</code> + hardware <code>rdtsc</code> Welch's t-test (<code>src/poly.s</code> &amp; <code>src/audit.s</code>).
+    </p>
+
+    <div class="tabs" role="tablist">
+      <button class="tab-btn active" id="tab-fo" onclick="switchTab('fo')">1. FIPS 203 FO &amp; §7.2 Simulator</button>
+      <button class="tab-btn" id="tab-ntt" onclick="switchTab('ntt')">2. AVX2 Montgomery Butterfly</button>
+      <button class="tab-btn" id="tab-ct" onclick="switchTab('ct')">3. Division-Free Compress &amp; Dudect</button>
+    </div>
+
+    <!-- PANEL 1: FIPS 203 FO & §7.2 -->
+    <section id="panel-fo" class="panel active">
+      <div class="card">
+        <h2>NIST FIPS 203 <code>ML-KEM-768</code> Constant-Time FO &amp; §7.2 Validator</h2>
+        <p>Select any verified scenario from the cross-checked OpenSSL 3.6.5 / Go <code>crypto/mlkem</code> KAT (<code>d=00..1f</code>, <code>z=20..3f</code>, <code>m=40..5f</code>) to inspect exact branchless mask execution.</p>
+        <div class="preset-row">
+          <button class="pbtn good" onclick="runFo('valid')">LAT-03: Valid Ciphertext (ct == c')</button>
+          <button class="pbtn danger" onclick="runFo('flip')">LAT-06: 1-Bit Flip ct[0] ^= 0x01 (FO Reject)</button>
+          <button class="pbtn danger" onclick="runFo('ekbad')">LAT-05: Malformed ek (§7.2 coeff=3329)</button>
+          <button class="pbtn danger" onclick="runFo('dkbad')">LAT-07: Corrupted dk H(ek) Tamper</button>
+        </div>
+        <div class="stat-grid" id="fo-stats"></div>
+        <div class="trace-box" id="fo-log"></div>
+      </div>
+    </section>
+
+    <!-- PANEL 2: AVX2 MONTGOMERY BUTTERFLY -->
+    <section id="panel-ntt" class="panel">
+      <div class="card">
+        <h2>5-Instruction 256-Bit AVX2 Montgomery Butterfly (<code>Q=3329</code>, <code>QINV=-3327</code>)</h2>
+        <p>Enter any signed 16-bit coefficients <code>lo</code>, <code>hi</code>, and root <code>zeta</code> (in Montgomery form) to trace exact <code>vpmullw</code>/<code>vpmulhw</code>/<code>vpsubw</code> lanes and verify Scalar == AVX2 bit-exactness.</p>
+        <div class="preset-row">
+          <button class="pbtn" onclick="setNtt(1200, 950, -1044)">Layer 1 (zeta=-1044)</button>
+          <button class="pbtn" onclick="setNtt(-1500, 1660, 1628)">Layer 7 (zeta=1628)</button>
+          <button class="pbtn" onclick="setNtt(3000, -2800, 1441)">InvNTT Scale (f=1441)</button>
+        </div>
+        <div class="ctrl-grid">
+          <div class="ctrl"><label for="ntt-lo">lo (int16)</label><input type="number" id="ntt-lo" value="1200" oninput="calcNtt()"></div>
+          <div class="ctrl"><label for="ntt-hi">hi (int16)</label><input type="number" id="ntt-hi" value="950" oninput="calcNtt()"></div>
+          <div class="ctrl"><label for="ntt-z">zeta (int16 Mont)</label><input type="number" id="ntt-z" value="-1044" oninput="calcNtt()"></div>
+        </div>
+        <div class="stat-grid" id="ntt-stats"></div>
+        <div class="trace-box" id="ntt-log"></div>
+      </div>
+    </section>
+
+    <!-- PANEL 3: DIVISION-FREE COMPRESS & DUDECT -->
+    <section id="panel-ct" class="panel">
+      <div class="card">
+        <h2>Zero-<code>div</code> Constant-Time <code>Compress_d</code> &amp; Hardware <code>rdtsc</code> Dudect</h2>
+        <p>Test any coefficient <code>x ∈ [0, 3328]</code> against our exact Barrett reciprocal formula <code>(((x &lt;&lt; d) + 1664) * 20642679) &gt;&gt; 36</code> (0 mismatches across all 3,329 inputs, 0 variable-time <code>div</code> opcodes!) and inspect live Dudect Welch's <code>|t|</code>.</p>
+        <div class="ctrl-grid">
+          <div class="ctrl"><label for="cmp-x">Coefficient x (0..3328)</label><input type="number" id="cmp-x" min="0" max="3328" value="1665" oninput="calcCompress()"></div>
+          <div class="ctrl">
+            <label for="cmp-d">Compression bits d</label>
+            <select id="cmp-d" onchange="calcCompress()">
+              <option value="1">d = 1 (poly_tomsg)</option>
+              <option value="4">d = 4 (v ciphertext)</option>
+              <option value="10" selected>d = 10 (u ciphertext)</option>
+            </select>
+          </div>
+          <div class="ctrl"><label for="dud-m0">Class 0 Mean (Valid CT cyc)</label><input type="number" id="dud-m0" value="254471" oninput="calcDudect()"></div>
+          <div class="ctrl"><label for="dud-m1">Class 1 Mean (Tampered CT cyc)</label><input type="number" id="dud-m1" value="253901" oninput="calcDudect()"></div>
+        </div>
+        <div class="stat-grid" id="ct-stats"></div>
+        <div class="trace-box" id="ct-log"></div>
+      </div>
+    </section>
+
+    <footer>
+      <div>LATTICE-ASM Interactive Studio · <strong>Jacob William Dishongh</strong> (<a href="https://github.com/jdishongh3">@jdishongh3</a>)</div>
+      <div><a href="index.html">Overview</a> · <a href="report.html">Interop &amp; Dudect Report</a> · <a href="https://github.com/jdishongh3/lattice-asm">GitHub</a></div>
+    </footer>
+  </main>
+
+  <script>
+    function switchTab(name) {
+      ['fo', 'ntt', 'ct'].forEach(t => {
+        document.getElementById('tab-' + t).classList.toggle('active', t === name);
+        document.getElementById('panel-' + t).classList.toggle('active', t === name);
+      });
+    }
+
+    const foScenarios = {
+      valid: {
+        stats: [
+          ['ct_mem_eq_mask(ct, c\')', '0xFF (EXACT MATCH)', 'emerald'],
+          ['Selected Secret', 'K\' (Valid Key)', 'emerald'],
+          ['Secret Branches', '0 (Constant-Time)', ''],
+          ['Output K (prefix)', '9cddd089ffe70e39...', 'emerald']
+        ],
+        log: `[KEYGEN]   SHA3-256(ek) = a24e16d8f8f9383a95b77050f4d9fd2f5733eec1d63ef3c23ebf9918173669a7
+[ENCAPS]   FIPS 203 s7.2 ek validation (768 coeffs < 3329): PASS
+[ENCAPS]   SHA3-256(ct) = b4cfbd24cef67afd3764276c6980e0f88f8e9ca57f59b7f12fe1a9c1e72f4710
+[DECAPS]   1. m' = K-PKE.Decrypt(dk_pke, ct)
+           2. (K', r') = SHA3-512(m' || H(ek))
+           3. K_bar    = SHAKE256(z || ct, 32)   [always computed!]
+           4. c'       = K-PKE.Encrypt(ek, m', r')
+           5. mask     = ct_mem_eq_mask(ct, c', 1088) -> 0xFF
+           6. ss       = ct_cmov_bytes(K', K_bar, 32, 0xFF)
+           7. ct_zeroize(stack_secrets, 2368)
+[OUTPUT]   K = 9cddd089ffe70e3996e76f7c8d06746df34d07e8657bc0fcf2bb0e1c3084aea1 (EXACT vs OpenSSL 3.6.5)`
+      },
+      flip: {
+        stats: [
+          ['ct_mem_eq_mask(ct, c\')', '0x00 (TAMPERED!)', 'amber'],
+          ['Selected Secret', 'K_bar = J(z || ct)', 'amber'],
+          ['Secret Branches', '0 (Dudect |t|=0.25)', 'emerald'],
+          ['Output K_bar (prefix)', 'dcfc80c6db46ff70...', 'amber']
+        ],
+        log: `[ATTACK]   Active attacker flips 1 bit: ct_bad[0] = ct[0] ^ 0x01
+[DECAPS]   1. m' = K-PKE.Decrypt(dk_pke, ct_bad)
+           2. (K', r') = SHA3-512(m' || H(ek))
+           3. K_bar    = SHAKE256(z || ct_bad, 32)
+           4. c'       = K-PKE.Encrypt(ek, m', r')  [does NOT match ct_bad!]
+           5. mask     = ct_mem_eq_mask(ct_bad, c', 1088) -> 0x00  (ZERO branches!)
+           6. ss       = ct_cmov_bytes(K', K_bar, 32, 0x00) -> selects K_bar!
+           7. ct_zeroize(stack_secrets, 2368)
+[OUTPUT]   K_bar = dcfc80c6db46ff7028e3a4398651c063ae7a42c107a6dc8cb07141861698ab92 (EXACT vs OpenSSL 3.6.5)
+[DEFENSE]  IND-CCA2 preserved; attacker learns ZERO bits about secret key or decryption failure!`
+      },
+      ekbad: {
+        stats: [
+          ['FIPS 203 s7.2 Check', 'REJECTED (-1)', 'amber'],
+          ['Malformed Coeff', '3329 (0x0D01 >= Q)', 'amber'],
+          ['Branchless Accum', 'bad_accum = 1', ''],
+          ['Encaps Output', 'Aborted + Zeroized', 'emerald']
+        ],
+        log: `[ATTACK]   Attacker supplies malformed ek with 12-bit coeff[0] = 3329 (0x0D01 >= 3329)
+[VALIDATE] poly_frombytes_12_checked scans all 3 x 256 = 768 12-bit coefficients:
+             r10d = coeff - 3329 -> not r10d -> shr 31 -> OR into bad_accum
+           bad_accum != 0 -> kpke_encrypt returns -1 BEFORE generating ciphertext!
+[CLEANUP]  ct_zeroize(stack, 8856) wipes all ephemeral entropy & exits cleanly.
+[DEFENSE]  Full NIST FIPS 203 Section 7.2 Encapsulation Key Type Check enforced.`
+      },
+      dkbad: {
+        stats: [
+          ['Tampered Field', 'dk[2336] (H(ek))', 'amber'],
+          ['ct_mem_eq_mask(ct, c\')', '0x00 (MISMATCH)', 'amber'],
+          ['Selected Secret', 'K_bar (Safe Reject)', 'emerald'],
+          ['Valid K Leaked?', 'NO (K_bar != K)', 'emerald']
+        ],
+        log: `[ATTACK]   Fault injection / memory corruption flips 1 bit in stored H(ek) at dk[2336]
+[DECAPS]   1. K-PKE.Decrypt recovers m', but G(m' || H_corrupted) derives wrong coins r_bad!
+           2. Re-encryption c' = K-PKE.Encrypt(ek, m', r_bad) diverges from ct!
+           3. ct_mem_eq_mask(ct, c', 1088) -> 0x00
+           4. ct_cmov_bytes outputs pseudorandom K_bar != K without crashing or leaking m'!
+[DEFENSE]  Re-encryption verification detects internal key corruption automatically.`
+      }
+    };
+
+    function runFo(key) {
+      const s = foScenarios[key];
+      document.getElementById('fo-stats').innerHTML = s.stats.map(x =>
+        '<div class="stat"><div class="stat-lbl">' + x[0] + '</div><div class="stat-val ' + x[2] + '">' + x[1] + '</div></div>'
+      ).join('');
+      document.getElementById('fo-log').textContent = s.log;
+    }
+
+    function s16(x) { x = x & 0xFFFF; return x >= 32768 ? x - 65536 : x; }
+
+    function setNtt(lo, hi, z) {
+      document.getElementById('ntt-lo').value = lo;
+      document.getElementById('ntt-hi').value = hi;
+      document.getElementById('ntt-z').value = z;
+      calcNtt();
+    }
+
+    function calcNtt() {
+      const Q = 3329, QINV = -3327, V = 20159;
+      const lo = s16(parseInt(document.getElementById('ntt-lo').value, 10) || 0);
+      const hi = s16(parseInt(document.getElementById('ntt-hi').value, 10) || 0);
+      const z  = s16(parseInt(document.getElementById('ntt-z').value, 10) || 0);
+
+      // 5-insn AVX2 fqmul(hi, z)
+      const prod = hi * z;
+      const pLo = s16(prod);
+      const pHi = prod >> 16;
+      const t = s16(pLo * QINV);
+      const tqHi = (t * Q) >> 16;
+      const avxFq = s16(pHi - tqHi);
+
+      // Scalar exact check: (prod - t*Q) >> 16
+      const scFq = s16((prod - t * Q) >> 16);
+
+      const ctLo = s16(lo + avxFq);
+      const ctHi = s16(lo - avxFq);
+
+      // Gentleman-Sande inverse butterfly: lo' = barrett(lo + hi), hi' = fqmul(hi - lo, z)
+      const gsSum = s16(lo + hi);
+      const barT = s16(((gsSum * V) >> 16) + 512) >> 10;
+      const gsLo = s16(gsSum - s16(barT * Q));
+      const gsDiff = s16(hi - lo);
+      const gsProd = gsDiff * z;
+      const gsT = s16(s16(gsProd) * QINV);
+      const gsHi = s16((gsProd >> 16) - ((gsT * Q) >> 16));
+
+      document.getElementById('ntt-stats').innerHTML = [
+        ['fqmul(hi, zeta)', avxFq + (avxFq === scFq ? ' (Scalar==AVX2!)' : ' DIFF'), 'emerald'],
+        ['CT Butterfly (lo\', hi\')', '(' + ctLo + ', ' + ctHi + ')', ''],
+        ['GS Butterfly (lo\', hi\')', '(' + gsLo + ', ' + gsHi + ')', 'amber'],
+        ['AVX2 Width', '16 lanes / 5 insns', 'emerald']
+      ].map(x => '<div class="stat"><div class="stat-lbl">' + x[0] + '</div><div class="stat-val ' + x[2] + '">' + x[1] + '</div></div>').join('');
+
+      document.getElementById('ntt-log').textContent =
+`[INPUTS]   lo = ${lo},  hi = ${hi},  zeta = ${z}  (mod Q=3329, QINV=-3327)
+[AVX2 1]   vpmullw ymm9,  hi, zeta     -> lo16(hi*zeta)  = ${pLo}
+[AVX2 2]   vpmulhw ymm10, hi, zeta     -> hi16(hi*zeta)  = ${pHi}
+[AVX2 3]   vpmullw ymm9,  ymm9, QINV   -> t = lo16*QINV  = ${t}
+[AVX2 4]   vpmulhw ymm9,  ymm9, Q      -> hi16(t*3329)   = ${tqHi}
+[AVX2 5]   vpsubw  ymm9,  ymm10, ymm9  -> fqmul = ${avxFq}   (Scalar reference = ${scFq}, EXACT=${avxFq === scFq})
+[CT OUT]   lo' = vpaddw(lo, fqmul) = ${ctLo}   |   hi' = vpsubw(lo, fqmul) = ${ctHi}
+[GS OUT]   lo' = barrett_avx2(lo+hi) = ${gsLo} |   hi' = fqmul(hi-lo, zeta) = ${gsHi}`;
+    }
+
+    function calcCompress() {
+      const Q = 3329n;
+      let x = parseInt(document.getElementById('cmp-x').value, 10);
+      if (isNaN(x) || x < 0) x = 0;
+      if (x > 3328) x = 3328;
+      const d = BigInt(parseInt(document.getElementById('cmp-d').value, 10) || 10);
+      const bx = BigInt(x);
+      const mask = (1n << d) - 1n;
+      const exact = (((bx << (d + 1n)) + Q) / (2n * Q)) & mask;
+      const fast  = ((((bx << d) + 1664n) * 20642679n) >> 36n) & mask;
+      const decomp = ((fast * Q) + (1n << (d - 1n))) >> d;
+      window._cmpState = { x, d: Number(d), exact: Number(exact), fast: Number(fast), decomp: Number(decomp) };
+      renderCtPanel();
+    }
+
+    function calcDudect() {
+      const m0 = parseFloat(document.getElementById('dud-m0').value) || 254471;
+      const m1 = parseFloat(document.getElementById('dud-m1').value) || 253901;
+      // Realistic per-sample SD from measured host decapsulation variance (~13,300 cyc over ~910 samples)
+      const se = Math.sqrt((13300 * 13300) / 915 + (13300 * 13300) / 908);
+      const t = Math.abs(m0 - m1) / se;
+      window._dudState = { m0, m1, t };
+      renderCtPanel();
+    }
+
+    function renderCtPanel() {
+      const c = window._cmpState || { x: 1665, d: 10, exact: 512, fast: 512, decomp: 1665 };
+      const u = window._dudState || { m0: 254471, m1: 253901, t: 0.91 };
+      const pass = u.t < 4.5;
+      document.getElementById('ct-stats').innerHTML = [
+        ['FIPS 203 Exact Compress', c.exact + ' (d=' + c.d + ')', ''],
+        ['Zero-div Assembly Formula', c.fast + (c.fast === c.exact ? ' (BIT-EXACT!)' : ' DIFF'), 'emerald'],
+        ['Decompress_d Roundtrip', c.decomp + ' (err=' + Math.abs(c.decomp - c.x) + ')', ''],
+        ['Dudect Welch |t|', u.t.toFixed(2) + (pass ? ' (< 4.50 PASS)' : ' (LEAK!)'), pass ? 'emerald' : 'amber']
+      ].map(x => '<div class="stat"><div class="stat-lbl">' + x[0] + '</div><div class="stat-val ' + x[2] + '">' + x[1] + '</div></div>').join('');
+
+      document.getElementById('ct-log').textContent =
+`[ZERO-DIV COMPRESS_d]
+  x = ${c.x}, d = ${c.d}
+  Reference:  (((x << ${c.d + 1}) + 3329) / 6658) & ${(1 << c.d) - 1}           = ${c.exact}
+  Assembly:   ((((x << ${c.d}) + 1664) * 20642679) >> 36) & ${(1 << c.d) - 1}  = ${c.fast}  [0 div/idiv!]
+  Decompress: ((${c.fast} * 3329) + ${1 << (c.d - 1)}) >> ${c.d}              = ${c.decomp}
+
+[HARDWARE RDTSC DUDECT WELCH'S t-TEST]
+  Class 0 (Valid CT Decaps):     mean = ${u.m0.toFixed(0)} cycles (n = 915)
+  Class 1 (Tampered FO Reject):  mean = ${u.m1.toFixed(0)} cycles (n = 908)
+  Welch's |t|-statistic:         ${u.t.toFixed(2)}  ${pass ? '(< 4.50 -> CONSTANT-TIME PASS)' : '(>= 4.50 -> TIMING DIFFERENCE DETECTED)'}`;
+    }
+
+    runFo('valid');
+    calcNtt();
+    calcCompress();
+    calcDudect();
+  </script>
+</body>
+</html>

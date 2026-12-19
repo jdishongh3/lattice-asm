@@ -1,0 +1,6 @@
+build/
+lattice
+*.o
+*.bin
+*.der
+*.pem
