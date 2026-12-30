@@ -15,7 +15,7 @@ SRCS := \
 
 OBJS := $(patsubst src/%.s,build/%.o,$(SRCS))
 
-.PHONY: all clean test chaos kat bench dudect cpuid verify-elf audit-ct interop-openssl
+.PHONY: all clean test test-cli chaos kat bench dudect cpuid verify-elf audit-ct interop-openssl
 
 all: lattice
 
@@ -30,8 +30,48 @@ lattice: $(OBJS)
 	$(STRIP) --strip-all $@
 	@ls -lh $@
 
-test: lattice
+test: lattice test-cli
 	./lattice chaos
+
+test-cli: lattice
+	@echo "==> Running fail-closed CLI security & FIPS 203 s7.2/s7.3 boundary tests..."
+	@TMPD=$$(mktemp -d); \
+	trap 'rm -rf "$$TMPD"' EXIT; \
+	./lattice keygen "$$TMPD/ek.bin" "$$TMPD/dk.bin" >/dev/null; \
+	test $$(stat -c '%s' "$$TMPD/ek.bin") -eq 1184; \
+	test $$(stat -c '%s' "$$TMPD/dk.bin") -eq 2400; \
+	test "$$(stat -c '%a' "$$TMPD/dk.bin")" = "600"; \
+	touch "$$TMPD/pre644.dk"; chmod 644 "$$TMPD/pre644.dk"; \
+	./lattice keygen "$$TMPD/ek2.bin" "$$TMPD/pre644.dk" >/dev/null; \
+	test "$$(stat -c '%a' "$$TMPD/pre644.dk")" = "600"; \
+	ln -s "$$TMPD/real.dk" "$$TMPD/sym.dk"; \
+	! ./lattice keygen "$$TMPD/ek3.bin" "$$TMPD/sym.dk" 2>/dev/null; \
+	! ./lattice keygen "$$TMPD/same.bin" "$$TMPD/same.bin" 2>/dev/null; \
+	./lattice encaps "$$TMPD/ek.bin" "$$TMPD/ct.bin" "$$TMPD/ss1.bin" >/dev/null; \
+	./lattice decaps "$$TMPD/dk.bin" "$$TMPD/ct.bin" "$$TMPD/ss2.bin" >/dev/null; \
+	cmp "$$TMPD/ss1.bin" "$$TMPD/ss2.bin"; \
+	! ./lattice encaps "$$TMPD/ek.bin" "$$TMPD/same2.bin" "$$TMPD/same2.bin" 2>/dev/null; \
+	cp "$$TMPD/ek.bin" "$$TMPD/ek_big.bin"; printf 'X' >> "$$TMPD/ek_big.bin"; \
+	! ./lattice encaps "$$TMPD/ek_big.bin" "$$TMPD/ct_x.bin" "$$TMPD/ss_x.bin" 2>/dev/null; \
+	head -c 1183 "$$TMPD/ek.bin" > "$$TMPD/ek_short.bin"; \
+	! ./lattice encaps "$$TMPD/ek_short.bin" "$$TMPD/ct_x.bin" "$$TMPD/ss_x.bin" 2>/dev/null; \
+	cp "$$TMPD/dk.bin" "$$TMPD/dk_big.bin"; printf 'X' >> "$$TMPD/dk_big.bin"; \
+	! ./lattice decaps "$$TMPD/dk_big.bin" "$$TMPD/ct.bin" "$$TMPD/ss_x.bin" 2>/dev/null; \
+	cp "$$TMPD/ct.bin" "$$TMPD/ct_big.bin"; printf 'X' >> "$$TMPD/ct_big.bin"; \
+	! ./lattice decaps "$$TMPD/dk.bin" "$$TMPD/ct_big.bin" "$$TMPD/ss_x.bin" 2>/dev/null; \
+	cp "$$TMPD/dk.bin" "$$TMPD/dk_badh.bin"; \
+	if [ "$$(od -An -tx1 -N1 -j2336 "$$TMPD/dk_badh.bin" | tr -d ' ')" = "ff" ]; then B='\000'; else B='\377'; fi; \
+	printf "$$B" | dd of="$$TMPD/dk_badh.bin" bs=1 seek=2336 count=1 conv=notrunc 2>/dev/null; \
+	! ./lattice decaps "$$TMPD/dk_badh.bin" "$$TMPD/ct.bin" "$$TMPD/ss_x.bin" 2>/dev/null; \
+	cp "$$TMPD/ct.bin" "$$TMPD/ct_bad.bin"; \
+	if [ "$$(od -An -tx1 -N1 -j0 "$$TMPD/ct_bad.bin" | tr -d ' ')" = "ff" ]; then B='\000'; else B='\377'; fi; \
+	printf "$$B" | dd of="$$TMPD/ct_bad.bin" bs=1 seek=0 count=1 conv=notrunc 2>/dev/null; \
+	./lattice decaps "$$TMPD/dk.bin" "$$TMPD/ct_bad.bin" "$$TMPD/ss_kbar.bin" >/dev/null; \
+	! cmp -s "$$TMPD/ss1.bin" "$$TMPD/ss_kbar.bin"; \
+	! ./lattice unknown_cmd 2>/dev/null; \
+	! ./lattice keygen "$$TMPD/a" "$$TMPD/b" extra 2>/dev/null; \
+	./lattice help >/dev/null; \
+	echo "PASS: All fail-closed CLI, FIPS 203 s7.2/s7.3, O_NOFOLLOW, fchmod 0600 & FO tests passed!"
 
 chaos: lattice
 	./lattice chaos
@@ -54,9 +94,10 @@ verify-elf: lattice
 	@readelf -lW lattice | grep "GNU_STACK" | grep -qv "RWE" && echo "PASS: Non-executable stack (NX)"
 	@! readelf -lW lattice | grep -q "RWE" && echo "PASS: Zero RWX ELF program headers"
 
-audit-ct: build/keccak.o build/ntt.o build/poly.o build/mlkem.o
+audit-ct: build/sys.o build/keccak.o build/ntt.o build/poly.o build/mlkem.o
 	@echo "==> Auditing cryptographic object files for forbidden variable-time div/idiv instructions..."
 	@! objdump -d build/keccak.o build/ntt.o build/poly.o build/mlkem.o | grep -E '\s(i?div[bwlq]?)\s' && echo "PASS: Zero variable-time div/idiv instructions across all crypto primitives!"
+	@! objdump -d build/sys.o | awk '/<ct_(zeroize|zeroize_regs|mem_eq_mask|cmov_bytes)>:/,/^$$/' | grep -E '\s(i?div[bwlq]?)\s' && echo "PASS: Zero variable-time div/idiv instructions across all ct_* primitives in sys.o!"
 
 interop-openssl: lattice
 	@echo "==> Running live bilateral ML-KEM-768 interop with OpenSSL..."

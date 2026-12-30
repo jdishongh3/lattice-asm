@@ -33,44 +33,46 @@ kpke_keygen:
     push r13
     push r14
     push r15
-    sub rsp, 5368
-    # Stack layout (total 5368 = 16*335 + 8 -> 16-byte aligned before calls!):
+    sub rsp, 5752
+    # Stack layout (total 5752 = 16*359 + 8 -> 16-byte aligned before calls!):
     #   [rsp +    0 .. 1535]: s_hat[3]     (1536 B)
     #   [rsp + 1536 .. 3071]: e_hat[3]     (1536 B)
     #   [rsp + 3072 .. 4607]: A_row[3]     (1536 B)
     #   [rsp + 4608 .. 5119]: t_poly       ( 512 B)
-    #   [rsp + 5120 .. 5247]: prf_buf      ( 128 B)
-    #   [rsp + 5248 .. 5311]: g_out        (  64 B: rho=[5248..5279], sigma=[5280..5311])
-    #   [rsp + 5312 .. 5344]: d_k          (  33 B: d || 0x03)
+    #   [rsp + 5120 .. 5631]: prf_buf4     ( 512 B: 4 x 128B parallel AVX2 PRF!)
+    #   [rsp + 5632 .. 5695]: g_out        (  64 B: rho=[5632..5663], sigma=[5664..5695])
+    #   [rsp + 5696 .. 5728]: d_k          (  33 B: d || 0x03)
 
     mov r12, rdi                # ek[1184]
     mov r13, rsi                # dk_pke[1152]
 
     # 1. (rho, sigma) = SHA3-512(d || 3)  [Final NIST FIPS 203!]
-    lea rdi, [rsp + 5312]
+    lea rdi, [rsp + 5696]
     mov rsi, rdx
     mov ecx, 32
     rep movsb
-    mov byte ptr [rsp + 5344], 3
+    mov byte ptr [rsp + 5728], 3
 
-    lea rdi, [rsp + 5248]       # g_out
-    lea rsi, [rsp + 5312]       # d || 3
+    lea rdi, [rsp + 5632]       # g_out
+    lea rsi, [rsp + 5696]       # d || 3
     mov edx, 33
     call sha3_512
 
-    # 2. Sample s[0..2] (nonces 0,1,2) -> NTT -> encode dk_pke[0..1151]
-    xor ebx, ebx                # i = 0..2
-.Lkg_s:
-    lea rdi, [rsp + 5120]       # prf_buf
-    lea rsi, [rsp + 5280]       # sigma
-    mov edx, ebx                # nonce = i
-    call mlkem_prf_eta2
+    # 2. Sample s[0..2] + e[0] via ONE 4-way AVX2 PRF(sigma, 0..3)
+    lea rdi, [rsp + 5120]       # prf_buf4
+    lea rsi, [rsp + 5664]       # sigma
+    xor edx, edx                # base_nonce = 0 (nonces 0,1,2,3)
+    call mlkem_prf_eta2_x4
 
+    xor ebx, ebx                # i = 0..2 for s_hat[i]
+.Lkg_s:
     mov eax, ebx
     shl eax, 9                  # i * 512
     lea r14, [rsp + rax]        # &s_hat[i]
+    mov eax, ebx
+    shl eax, 7                  # i * 128
     mov rdi, r14
-    lea rsi, [rsp + 5120]
+    lea rsi, [rsp + 5120 + rax]
     call poly_cbd_eta2
     mov rdi, r14
     call poly_ntt
@@ -85,43 +87,43 @@ kpke_keygen:
     cmp ebx, 3
     jb .Lkg_s
 
-    # 3. Sample e[0..2] (nonces 3,4,5) -> NTT
-    xor ebx, ebx
-.Lkg_e:
-    lea rdi, [rsp + 5120]
-    lea rsi, [rsp + 5280]
-    lea edx, [ebx + 3]          # nonce = i + 3
-    call mlkem_prf_eta2
+    # e_hat[0] from prf_buf4[3*128] (nonce 3)
+    lea r14, [rsp + 1536]
+    mov rdi, r14
+    lea rsi, [rsp + 5120 + 384]
+    call poly_cbd_eta2
+    mov rdi, r14
+    call poly_ntt
 
-    mov eax, ebx
-    shl eax, 9
-    lea r14, [rsp + 1536 + rax] # &e_hat[i]
+    # 3. Sample e[1..2] via ONE 4-way AVX2 PRF(sigma, 4..7) (lanes 0,1 = nonces 4,5)
+    lea rdi, [rsp + 5120]
+    lea rsi, [rsp + 5664]
+    mov edx, 4
+    call mlkem_prf_eta2_x4
+
+    lea r14, [rsp + 1536 + 512] # &e_hat[1]
     mov rdi, r14
     lea rsi, [rsp + 5120]
     call poly_cbd_eta2
     mov rdi, r14
     call poly_ntt
 
-    inc ebx
-    cmp ebx, 3
-    jb .Lkg_e
+    lea r14, [rsp + 1536 + 1024] # &e_hat[2]
+    mov rdi, r14
+    lea rsi, [rsp + 5120 + 128]
+    call poly_cbd_eta2
+    mov rdi, r14
+    call poly_ntt
 
-    # 4. For each row i=0..2: sample A_hat[i][j] = SampleNTT(rho, j, i),
+    # 4. For each row i=0..2: sample A_hat[i][0..2] in parallel via AVX2 poly_sample_ntt_x3,
     #    t_hat[i] = tomont(A_hat[i] . s_hat) + e_hat[i], encode into ek[i*384]
     xor ebx, ebx                # i = 0..2
 .Lkg_row:
-    xor ebp, ebp                # j = 0..2
-.Lkg_col:
-    mov eax, ebp
-    shl eax, 9
-    lea rdi, [rsp + 3072 + rax] # &A_row[j]
-    lea rsi, [rsp + 5248]       # rho
-    mov edx, ebp                # b0 = j (FIPS 203 Alg 13 line 7!)
-    mov ecx, ebx                # b1 = i
-    call poly_sample_ntt
-    inc ebp
-    cmp ebp, 3
-    jb .Lkg_col
+    lea rdi, [rsp + 3072]       # &A_row[0..2]
+    lea rsi, [rsp + 5632]       # rho
+    mov edx, ebx                # row = i
+    xor ecx, ecx                # transpose = 0 (b0=j, b1=i)
+    call poly_sample_ntt_x3
 
     lea rdi, [rsp + 4608]       # t_poly
     lea rsi, [rsp + 3072]       # A_row[0..2]
@@ -152,16 +154,17 @@ kpke_keygen:
 
     # 5. Append rho[0..31] to ek[1152..1183]
     lea rdi, [r12 + 1152]
-    lea rsi, [rsp + 5248]
+    lea rsi, [rsp + 5632]
     mov ecx, 32
     rep movsb
 
-    # 6. Zeroize all secret stack material
+    # 6. Zeroize all secret stack material & vector registers
     mov rdi, rsp
-    mov esi, 5368
+    mov esi, 5752
     call ct_zeroize
+    call ct_zeroize_regs
 
-    add rsp, 5368
+    add rsp, 5752
     pop r15
     pop r14
     pop r13
@@ -184,16 +187,16 @@ kpke_encrypt:
     push r13
     push r14
     push r15
-    sub rsp, 8856
-    # Stack layout (8856 = 16*553 + 8 -> 16-byte aligned!):
+    sub rsp, 9240
+    # Stack layout (9240 = 16*577 + 8 -> 16-byte aligned!):
     #   [rsp +    0 .. 1535]: t_hat[3]     (1536 B)
     #   [rsp + 1536 .. 3071]: y_hat[3]     (1536 B)
     #   [rsp + 3072 .. 4607]: e1[3]        (1536 B)
     #   [rsp + 4608 .. 6143]: A_T_row[3]   (1536 B)
     #   [rsp + 6144 .. 7679]: u[3]         (1536 B)
-    #   [rsp + 7680 .. 8191]: v / e2       ( 512 B)
-    #   [rsp + 8192 .. 8703]: mu           ( 512 B)
-    #   [rsp + 8704 .. 8831]: prf_buf      ( 128 B)
+    #   [rsp + 7680 .. 8191]: v            ( 512 B)
+    #   [rsp + 8192 .. 8703]: e2 -> mu     ( 512 B)
+    #   [rsp + 8704 .. 9215]: prf_buf4     ( 512 B: 4 x 128B parallel AVX2 PRF!)
 
     mov r12, rdi                # c[1088]
     mov r13, rsi                # ek[1184]
@@ -218,19 +221,21 @@ kpke_encrypt:
     test ebp, ebp
     jnz .Lenc_invalid_ek
 
-    # 2. Sample y[0..2] (nonces 0,1,2) -> NTT
-    xor ebx, ebx
-.Lenc_y:
+    # 2. Sample y[0..2] + e1[0] via ONE 4-way AVX2 PRF(coins, 0..3)
     lea rdi, [rsp + 8704]
     mov rsi, r15                # coins
-    mov edx, ebx
-    call mlkem_prf_eta2
+    xor edx, edx                # base_nonce = 0
+    call mlkem_prf_eta2_x4
 
+    xor ebx, ebx
+.Lenc_y:
     mov eax, ebx
     shl eax, 9
     lea rbp, [rsp + 1536 + rax] # &y_hat[i]
+    mov eax, ebx
+    shl eax, 7
     mov rdi, rbp
-    lea rsi, [rsp + 8704]
+    lea rsi, [rsp + 8704 + rax]
     call poly_cbd_eta2
     mov rdi, rbp
     call poly_ntt
@@ -238,38 +243,37 @@ kpke_encrypt:
     cmp ebx, 3
     jb .Lenc_y
 
-    # 3. Sample e1[0..2] (nonces 3,4,5)
-    xor ebx, ebx
-.Lenc_e1:
+    # e1[0] from prf_buf4[3*128] (nonce 3)
+    lea rdi, [rsp + 3072]
+    lea rsi, [rsp + 8704 + 384]
+    call poly_cbd_eta2
+
+    # 3. Sample e1[1..2] + e2 via ONE 4-way AVX2 PRF(coins, 4..7) (lanes 0,1,2 = nonces 4,5,6)
     lea rdi, [rsp + 8704]
     mov rsi, r15
-    lea edx, [ebx + 3]
-    call mlkem_prf_eta2
+    mov edx, 4
+    call mlkem_prf_eta2_x4
 
-    mov eax, ebx
-    shl eax, 9
-    lea rdi, [rsp + 3072 + rax] # &e1[i]
+    lea rdi, [rsp + 3072 + 512] # e1[1]
     lea rsi, [rsp + 8704]
     call poly_cbd_eta2
-    inc ebx
-    cmp ebx, 3
-    jb .Lenc_e1
 
-    # 4. u[i] = invntt(A_hat^T[i] . y_hat) + e1[i]  (Note: A_hat^T[i][j] = SampleNTT(rho, i, j)!)
+    lea rdi, [rsp + 3072 + 1024] # e1[2]
+    lea rsi, [rsp + 8704 + 128]
+    call poly_cbd_eta2
+
+    lea rdi, [rsp + 8192]       # e2 (saved in [rsp+8192] until step 5!)
+    lea rsi, [rsp + 8704 + 256]
+    call poly_cbd_eta2
+
+    # 4. u[i] = invntt(A_hat^T[i] . y_hat) + e1[i] using 3-way AVX2 poly_sample_ntt_x3!
     xor ebx, ebx                # i = 0..2
 .Lenc_u_row:
-    xor ebp, ebp                # j = 0..2
-.Lenc_u_col:
-    mov eax, ebp
-    shl eax, 9
-    lea rdi, [rsp + 4608 + rax] # &A_T_row[j]
+    lea rdi, [rsp + 4608]       # &A_T_row[0..2]
     lea rsi, [r13 + 1152]       # rho = &ek[1152]
-    mov edx, ebx                # b0 = i (TRANSPOSE!)
-    mov ecx, ebp                # b1 = j
-    call poly_sample_ntt
-    inc ebp
-    cmp ebp, 3
-    jb .Lenc_u_col
+    mov edx, ebx                # row = i
+    mov ecx, 1                  # transpose = 1 (b0=i, b1=j)
+    call poly_sample_ntt_x3
 
     mov eax, ebx
     shl eax, 9
@@ -305,22 +309,13 @@ kpke_encrypt:
     lea rdi, [rsp + 7680]
     call poly_invntt
 
-    # Sample e2 (nonce 6) into mu slot temporarily, add to v
-    lea rdi, [rsp + 8704]
-    mov rsi, r15
-    mov edx, 6
-    call mlkem_prf_eta2
-
-    lea rdi, [rsp + 8192]       # e2
-    lea rsi, [rsp + 8704]
-    call poly_cbd_eta2
-
+    # Add pre-sampled e2 ([rsp+8192]) to v
     lea rdi, [rsp + 7680]
     lea rsi, [rsp + 7680]
     lea rdx, [rsp + 8192]
     call poly_add
 
-    # Decode message m -> mu, add to v
+    # Decode message m -> mu (reusing [rsp+8192]), add to v
     lea rdi, [rsp + 8192]
     mov rsi, r14
     call poly_frommsg
@@ -342,13 +337,14 @@ kpke_encrypt:
     lea rsi, [rsp + 7680]
     call poly_compress_d4
 
-    # 7. Zeroize secrets & return 0
+    # 7. Zeroize secrets & vector registers, return 0
     mov rdi, rsp
-    mov esi, 8856
+    mov esi, 9240
     call ct_zeroize
+    call ct_zeroize_regs
 
     xor eax, eax
-    add rsp, 8856
+    add rsp, 9240
     pop r15
     pop r14
     pop r13
@@ -359,10 +355,11 @@ kpke_encrypt:
 
 .Lenc_invalid_ek:
     mov rdi, rsp
-    mov esi, 8856
+    mov esi, 9240
     call ct_zeroize
+    call ct_zeroize_regs
     mov eax, -1
-    add rsp, 8856
+    add rsp, 9240
     pop r15
     pop r14
     pop r13
@@ -404,8 +401,9 @@ kpke_decrypt:
     lea rsi, [r14 + 960]
     call poly_decompress_d4
 
-    # 2. Decode s_hat[0..2] and transform u[0..2] -> NTT
+    # 2. Decode s_hat[0..2] (recording modulus validity in ebp) and transform u[0..2] -> NTT
     xor ebx, ebx
+    xor ebp, ebp                # err_accum = 0 iff all 768 s_hat coeffs < 3329
 .Ldec_loop:
     mov eax, ebx
     shl eax, 9
@@ -413,6 +411,7 @@ kpke_decrypt:
     imul eax, ebx, 384
     lea rsi, [r13 + rax]
     call poly_frombytes_12_checked
+    or ebp, eax
 
     mov eax, ebx
     shl eax, 9
@@ -445,17 +444,103 @@ kpke_decrypt:
     lea rsi, [rsp + 3584]
     call poly_tomsg
 
-    # 5. Zeroize secret stack
+    # 5. Zeroize secret stack & vector registers; return s_hat validity status
     mov rdi, rsp
     mov esi, 4104
     call ct_zeroize
+    call ct_zeroize_regs
 
+    mov eax, ebp
     add rsp, 4104
     pop r15
     pop r14
     pop r13
     pop r12
     pop rbp
+    pop rbx
+    ret
+
+# ==============================================================================
+# FIPS 203 §7.2 Encapsulation Key Check & §7.3 Decapsulation Key Check
+# int mlkem768_check_ek(const uint8_t ek[1184] /*rdi*/) -> 0 valid, -1 invalid
+# int mlkem768_check_dk(const uint8_t dk[2400] /*rdi*/) -> 0 valid, -1 invalid
+# ==============================================================================
+.global mlkem768_check_ek
+mlkem768_check_ek:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 512                # 3 pushes + 512 = 536 -> 16-byte aligned; scratch poly
+    mov r12, rdi                # ek[1184]
+    xor ebx, ebx                # i = 0..2
+    xor r13d, r13d              # err_accum = 0
+.Lcek_loop:
+    mov rdi, rsp
+    imul eax, ebx, 384
+    lea rsi, [r12 + rax]
+    call poly_frombytes_12_checked
+    or r13d, eax
+    inc ebx
+    cmp ebx, 3
+    jb .Lcek_loop
+    mov rdi, rsp
+    mov esi, 512
+    call ct_zeroize
+    mov eax, r13d
+    add rsp, 512
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+.global mlkem768_check_dk
+mlkem768_check_dk:
+    push rbx
+    push r12
+    push r13
+    sub rsp, 560                # 3 pushes + 560 = 584 -> 16-byte aligned
+                                # [rsp+0..511]=poly scratch, [rsp+512..543]=H(ek)
+    mov r12, rdi                # dk[2400]
+    xor r13d, r13d              # err_accum = 0 (non-zero -> invalid)
+
+    # 1. Verify dk_pke[0..1151] (768 coeffs < 3329) & embedded ek = dk[1152..2335] (< 3329)
+    xor ebx, ebx                # i = 0..5 (first 3 = dk_pke, next 3 = ek)
+.Lcdk_loop:
+    mov rdi, rsp
+    imul eax, ebx, 384
+    lea rsi, [r12 + rax]
+    call poly_frombytes_12_checked
+    or r13d, eax
+    inc ebx
+    cmp ebx, 6
+    jb .Lcdk_loop
+
+    # 2. Verify FIPS 203 §7.3 Hash Check: SHA3-256(dk[1152..2335]) == dk[2336..2367]
+    lea rdi, [rsp + 512]
+    lea rsi, [r12 + 1152]
+    mov edx, 1184
+    call sha3_256
+
+    lea rdi, [rsp + 512]
+    lea rsi, [r12 + 2336]
+    mov edx, 32
+    call ct_mem_eq_mask         # 0xFF if match, 0x00 if mismatch
+    xor eax, 0xFF               # 0 if match, 0xFF if mismatch
+    or r13d, eax
+
+    # Zeroize scratch buffer containing decoded dk_pke secret coefficients!
+    mov rdi, rsp
+    mov esi, 560
+    call ct_zeroize
+
+    # Return 0 iff r13d == 0, else -1 (branchless)
+    mov eax, r13d
+    neg eax
+    or eax, r13d
+    sar eax, 31                 # 0 if valid, -1 if invalid
+    add rsp, 560
+    pop r13
+    pop r12
     pop rbx
     ret
 
@@ -595,7 +680,7 @@ mlkem768_encaps_derand:
     rep movsb
 
     mov rdi, rsp
-    mov esi, 128
+    mov esi, 136
     call ct_zeroize
     xor eax, eax
     add rsp, 136
@@ -607,7 +692,7 @@ mlkem768_encaps_derand:
 
 .Lencd_err:
     mov rdi, rsp
-    mov esi, 128
+    mov esi, 136
     call ct_zeroize
     mov eax, -1
     add rsp, 136
@@ -690,11 +775,12 @@ mlkem768_decaps:
     mov r13, rsi                # ct[1088]
     mov r14, rdx                # dk[2400]
 
-    # 1. m' = K-PKE.Decrypt(dk[0..1151], ct)
+    # 1. m' = K-PKE.Decrypt(dk[0..1151], ct); record s_hat validity in r15d
     lea rdi, [rsp + 0]
     mov rsi, r14                # dk_pke
     mov rdx, r13                # ct
     call kpke_decrypt
+    mov r15d, eax
 
     # 2. Append h = dk[2336..2367] -> (K', r') = G(m' || h)
     lea rdi, [rsp + 32]
@@ -723,18 +809,34 @@ mlkem768_decaps:
     mov ecx, 1120
     call shake256
 
-    # 4. c' = K-PKE.Encrypt(ek = dk[1152..2335], m', r')
+    # 4. Pre-zeroize c' so malformed embedded ek can never compare uninitialized stack bytes,
+    #    then compute c' = K-PKE.Encrypt(ek = dk[1152..2335], m', r') and record validity!
+    lea rdi, [rsp + 160]
+    mov esi, 1088
+    call ct_zeroize
+
     lea rdi, [rsp + 160]        # c'
     lea rsi, [r14 + 1152]       # ek
     lea rdx, [rsp + 0]          # m'
     lea rcx, [rsp + 96]         # r'
     call kpke_encrypt
+    or r15d, eax                # 0 iff BOTH dk_pke & embedded ek had all coeffs < 3329
 
-    # 5. Constant-time comparison ct == c' (ZERO branches!)
+    # Branchless validity mask: r15d = (r15d == 0) ? 0xFF : 0x00
+    mov ecx, r15d
+    neg ecx
+    or ecx, r15d
+    sar ecx, 31
+    not ecx
+    and ecx, 0xFF
+    mov r15d, ecx
+
+    # 5. Constant-time comparison ct == c' AND validity mask (ZERO branches!)
     mov rdi, r13                # ct
     lea rsi, [rsp + 160]        # c'
     mov edx, 1088
     call ct_mem_eq_mask         # al = 0xFF if equal, 0x00 if tampered!
+    and eax, r15d               # force 0x00 (K_bar) if embedded ek/dk_pke was malformed!
 
     # 6. Constant-time select ss = eq ? K' : K_bar (ZERO branches!)
     mov rdi, r12                # ss
@@ -744,10 +846,11 @@ mlkem768_decaps:
     mov r8d, eax                # mask
     call ct_cmov_bytes
 
-    # 7. Zeroize all secret stack material
+    # 7. Zeroize entire secret stack frame & vector registers
     mov rdi, rsp
-    mov esi, 2368
+    mov esi, 2376
     call ct_zeroize
+    call ct_zeroize_regs
 
     add rsp, 2376
     pop r15

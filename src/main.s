@@ -43,7 +43,8 @@ msg_usage:
     .ascii "  ./lattice cpuid                             Inspect CPUID + XGETBV AVX2 ISA dispatch\n"
     .asciz "  ./lattice help                              Show this help\n"
 
-msg_err_args:  .asciz "ERROR: Missing required file path arguments. Run './lattice help'.\n"
+msg_err_args:  .asciz "ERROR: Invalid argument count. Run './lattice help'.\n"
+msg_err_cmd:   .asciz "ERROR: Unknown command. Run './lattice help'.\n"
 msg_err_io:    .asciz "ERROR: File I/O or ML-KEM-768 validation failed.\n"
 msg_ok_kg:     .asciz "OK: ML-KEM-768 keypair generated (1184B ek, 2400B dk, mode 0600).\n"
 msg_ok_en:     .asciz "OK: ML-KEM-768 encapsulation complete (1088B ct, 32B ss).\n"
@@ -52,11 +53,45 @@ msg_ok_de:     .asciz "OK: ML-KEM-768 constant-time FO decapsulation complete (3
 .section .bss
 .balign 64
 cli_ek:  .skip 1184
-cli_dk:  .skip 2400
 cli_ct:  .skip 1088
+.balign 4096
+cli_secret_vault:
+cli_dk:  .skip 2400
 cli_ss:  .skip 32
+         .skip (4096 - 2432)    # dedicated 4096B page for madvise(MADV_DONTDUMP) + mlock!
 
 .section .text
+
+# Harden process & secret key page: PR_SET_DUMPABLE=0, MADV_DONTDUMP, best-effort mlock
+harden_process_vault:
+    sub rsp, 8                  # 16-byte stack alignment
+    mov edi, 4                  # PR_SET_DUMPABLE
+    xor esi, esi
+    xor edx, edx
+    xor ecx, ecx
+    call sys_prctl
+    lea rdi, [rip + cli_secret_vault]
+    mov esi, 4096
+    mov edx, 16                 # MADV_DONTDUMP
+    call sys_madvise
+    lea rdi, [rip + cli_secret_vault]
+    mov esi, 4096
+    call sys_mlock              # best-effort RAM pin (respects RLIMIT_MEMLOCK)
+    add rsp, 8
+    ret
+
+# Zeroize full 4096B secret vault page, scrub vector regs, & release mlock
+teardown_process_vault:
+    sub rsp, 8
+    lea rdi, [rip + cli_secret_vault]
+    mov esi, 4096
+    call ct_zeroize
+    call ct_zeroize_regs
+    lea rdi, [rip + cli_secret_vault]
+    mov esi, 4096
+    call sys_munlock
+    add rsp, 8
+    ret
 
 .global _start
 _start:
@@ -141,6 +176,12 @@ _start:
     test eax, eax
     jnz .Lshow_help
 
+    # Fail-closed on unknown subcommands (exit 2, stderr!)
+    lea rdi, [rip + msg_err_cmd]
+    call print_cstr_stderr
+    mov edi, 2
+    call sys_exit_group
+
 .Lshow_help:
     lea rdi, [rip + msg_usage]
     call print_cstr
@@ -149,7 +190,14 @@ _start:
 
 .Ldo_keygen:
     cmp r12, 4
-    jb .Lerr_args
+    jne .Lerr_args
+    # Reject colliding output paths (ek_out == dk_out would silently destroy ek!)
+    mov rdi, qword ptr [r13 + 16]
+    mov rsi, qword ptr [r13 + 24]
+    call cstr_eq
+    test eax, eax
+    jnz .Lerr_args
+    call harden_process_vault
     lea rdi, [rip + cli_ek]
     lea rsi, [rip + cli_dk]
     call mlkem768_keygen
@@ -167,9 +215,7 @@ _start:
     call write_exact_file
     test eax, eax
     jnz .Lerr_io
-    lea rdi, [rip + cli_dk]
-    mov esi, 2400
-    call ct_zeroize
+    call teardown_process_vault
     lea rdi, [rip + msg_ok_kg]
     call print_cstr
     xor edi, edi
@@ -177,7 +223,14 @@ _start:
 
 .Ldo_encaps:
     cmp r12, 5
-    jb .Lerr_args
+    jne .Lerr_args
+    # Reject colliding output paths (ct_out == ss_out would silently destroy ct!)
+    mov rdi, qword ptr [r13 + 24]
+    mov rsi, qword ptr [r13 + 32]
+    call cstr_eq
+    test eax, eax
+    jnz .Lerr_args
+    call harden_process_vault
     mov rdi, qword ptr [r13 + 16]   # ek_in
     lea rsi, [rip + cli_ek]
     mov edx, 1184
@@ -202,9 +255,7 @@ _start:
     call write_exact_file
     test eax, eax
     jnz .Lerr_io
-    lea rdi, [rip + cli_ss]
-    mov esi, 32
-    call ct_zeroize
+    call teardown_process_vault
     lea rdi, [rip + msg_ok_en]
     call print_cstr
     xor edi, edi
@@ -212,11 +263,17 @@ _start:
 
 .Ldo_decaps:
     cmp r12, 5
-    jb .Lerr_args
+    jne .Lerr_args
+    call harden_process_vault
     mov rdi, qword ptr [r13 + 16]   # dk_in
     lea rsi, [rip + cli_dk]
     mov edx, 2400
     call read_exact_file
+    test eax, eax
+    jnz .Lerr_io
+    # Mandatory NIST FIPS 203 §7.3 Decapsulation Key Validation (H(ek)==h & coeffs < 3329)
+    lea rdi, [rip + cli_dk]
+    call mlkem768_check_dk
     test eax, eax
     jnz .Lerr_io
     mov rdi, qword ptr [r13 + 24]   # ct_in
@@ -235,12 +292,7 @@ _start:
     call write_exact_file
     test eax, eax
     jnz .Lerr_io
-    lea rdi, [rip + cli_dk]
-    mov esi, 2400
-    call ct_zeroize
-    lea rdi, [rip + cli_ss]
-    mov esi, 32
-    call ct_zeroize
+    call teardown_process_vault
     lea rdi, [rip + msg_ok_de]
     call print_cstr
     xor edi, edi
@@ -277,19 +329,14 @@ _start:
 
 .Lerr_args:
     lea rdi, [rip + msg_err_args]
-    call print_cstr
+    call print_cstr_stderr
     mov edi, 2
     call sys_exit_group
 
 .Lerr_io:
-    lea rdi, [rip + cli_dk]
-    mov esi, 2400
-    call ct_zeroize
-    lea rdi, [rip + cli_ss]
-    mov esi, 32
-    call ct_zeroize
+    call teardown_process_vault
     lea rdi, [rip + msg_err_io]
-    call print_cstr
+    call print_cstr_stderr
     mov edi, 1
     call sys_exit_group
 

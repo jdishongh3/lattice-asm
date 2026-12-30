@@ -117,6 +117,27 @@ avx2_inv_z8:
     .word 383, 383, 383, 383, 383, 383, 383, 383, 264, 264, 264, 264, 264, 264, 264, 264
     .word -1325, -1325, -1325, -1325, -1325, -1325, -1325, -1325, 573, 573, 573, 573, 573, 573, 573, 573
 
+.balign 32
+avx2_bm_zetas:
+    .word -1103, 1103, 430, -430, -1251, 1251, 871, -871, 555, -555, 843, -843, 1550, -1550, 105, -105
+    .word 422, -422, 587, -587, -291, 291, -460, 460, 177, -177, -235, 235, 1574, -1574, 1653, -1653
+    .word -246, 246, 778, -778, -777, 777, 1483, -1483, 1159, -1159, -147, 147, -602, 602, 1119, -1119
+    .word -1590, 1590, 644, -644, 418, -418, 329, -329, -872, 872, 349, -349, -156, 156, -75, 75
+    .word 817, -817, 1097, -1097, 1322, -1322, -1285, 1285, 603, -603, 610, -610, -1465, 1465, 384, -384
+    .word -1215, 1215, -136, 136, -874, 874, 220, -220, 1218, -1218, -1335, 1335, -1187, 1187, -1659, 1659
+    .word -1185, 1185, -1530, 1530, -1510, 1510, -854, 854, -1278, 1278, 794, -794, -870, 870, 478, -478
+    .word -108, 108, -308, 308, 958, -958, -1460, 1460, 996, -996, 991, -991, 1522, -1522, 1628, -1628
+
+.balign 32
+avx2_shuf_eo:
+    .byte 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15
+    .byte 0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15
+
+.balign 32
+avx2_shuf_il:
+    .byte 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
+    .byte 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15
+
 .section .text
 
 # ==============================================================================
@@ -151,17 +172,17 @@ barrett_scalar:
     ret
 
 # uint16_t csubq_positive(int16_t a /*edi*/) -> eax in [0, 3328], ZERO branches!
-# First barrett-reduces a into [-3328, 3328], then adds Q if negative, then subtracts Q if >= Q.
+# Inlined Barrett reduces all int16_t strictly into [-1664, +1664]; conditional +Q maps to [0, 3328].
 .global csubq_positive
 csubq_positive:
-    call barrett_scalar         # eax in [-3328, 3328]
-    # If eax < 0: add 3329 (mask = eax >> 31)
-    mov edx, eax
-    sar edx, 31
-    and edx, 3329
-    add eax, edx                # now eax in [0, 6657]
-    # If eax >= 3329: sub 3329
-    sub eax, 3329
+    movsx ecx, di
+    imul eax, ecx, 20159
+    sar eax, 16
+    add eax, 512
+    sar eax, 10
+    imul eax, eax, 3329
+    sub ecx, eax
+    movsx eax, cx               # exhaustively verified in [-1664, +1664] for all int16_t
     mov edx, eax
     sar edx, 31
     and edx, 3329
@@ -299,8 +320,7 @@ invntt_scalar:
 
     # r[j+len] = fqmul(zeta, r[j+len] - t)
     sub r11d, r10d
-    movsx r11d, r11w
-    imul eax, r11d, 1
+    movsx eax, r11w
     imul eax, ebp
     movsx edx, ax
     imul edx, edx, -3327
@@ -387,6 +407,7 @@ invntt_scalar:
     vpsubw  \hi,   ymm10, ymm9
 .endm
 
+.p2align 4
 .global ntt_avx2
 ntt_avx2:
     vmovdqa ymm0, ymmword ptr [rip + vec_q]
@@ -552,6 +573,7 @@ ntt_avx2:
 # 4. 256-Bit AVX2 Inverse NTT — ALL 7 LAYERS + FINAL F=1441 SCALE IN YMM!
 # void invntt_avx2(int16_t r[256] /*rdi*/)
 # ==============================================================================
+.p2align 4
 .global invntt_avx2
 invntt_avx2:
     vmovdqa ymm0, ymmword ptr [rip + vec_q]
@@ -736,9 +758,89 @@ poly_invntt:
     jnz invntt_avx2
     jmp invntt_scalar
 
-# void poly_basemul_montgomery(int16_t r[256] /*rdi*/, const int16_t a[256] /*rsi*/, const int16_t b[256] /*rdx*/)
+.macro AVX2_FQMUL dst, src1, src2
+    vpmullw ymm14, \src1, \src2
+    vpmulhw ymm15, \src1, \src2
+    vpmullw ymm14, ymm14, ymm1
+    vpmulhw ymm14, ymm14, ymm0
+    vpsubw  \dst,  ymm15, ymm14
+.endm
+
+# void poly_basemul_avx2(int16_t r[256] /*rdi*/, const int16_t a[256] /*rsi*/, const int16_t b[256] /*rdx*/)
+# 16-lane AVX2 Montgomery BaseMul (bit-exact with poly_basemul_scalar; aliasing-safe!).
+.p2align 4
+.global poly_basemul_avx2
+poly_basemul_avx2:
+    vmovdqa ymm0, ymmword ptr [rip + vec_q]
+    vmovdqa ymm1, ymmword ptr [rip + vec_qinv]
+    vmovdqa ymm2, ymmword ptr [rip + avx2_shuf_eo]
+    vmovdqa ymm3, ymmword ptr [rip + avx2_shuf_il]
+    lea r8, [rip + avx2_bm_zetas]
+    xor ecx, ecx                # blk = 0..7 (32 coeffs / 64 bytes per iteration)
+.Lbma_loop:
+    mov r9d, ecx
+    shl r9d, 6                  # byte offset = blk * 64
+    mov r10d, ecx
+    shl r10d, 5                 # zeta offset = blk * 32
+
+    vmovdqu ymm4, ymmword ptr [rsi + r9 + 0]
+    vmovdqu ymm5, ymmword ptr [rsi + r9 + 32]
+    vpshufb ymm4, ymm4, ymm2
+    vpshufb ymm5, ymm5, ymm2
+    vpunpcklqdq ymm6, ymm4, ymm5    # a0
+    vpunpckhqdq ymm7, ymm4, ymm5    # a1
+
+    vmovdqu ymm4, ymmword ptr [rdx + r9 + 0]
+    vmovdqu ymm5, ymmword ptr [rdx + r9 + 32]
+    vpshufb ymm4, ymm4, ymm2
+    vpshufb ymm5, ymm5, ymm2
+    vpunpcklqdq ymm8, ymm4, ymm5    # b0
+    vpunpckhqdq ymm9, ymm4, ymm5    # b1
+
+    vmovdqa ymm10, ymmword ptr [r8 + r10]
+
+    # r0 = fqmul(fqmul(a1, b1), zeta) + fqmul(a0, b0)
+    AVX2_FQMUL ymm11, ymm7, ymm9
+    AVX2_FQMUL ymm11, ymm11, ymm10
+    AVX2_FQMUL ymm12, ymm6, ymm8
+    vpaddw ymm11, ymm11, ymm12
+
+    # r1 = fqmul(a0, b1) + fqmul(a1, b0)
+    AVX2_FQMUL ymm12, ymm6, ymm9
+    AVX2_FQMUL ymm13, ymm7, ymm8
+    vpaddw ymm12, ymm12, ymm13
+
+    # Re-interleave (r0, r1) back to memory order
+    vpunpcklqdq ymm4, ymm11, ymm12
+    vpunpckhqdq ymm5, ymm11, ymm12
+    vpshufb ymm4, ymm4, ymm3
+    vpshufb ymm5, ymm5, ymm3
+    vmovdqu ymmword ptr [rdi + r9 + 0], ymm4
+    vmovdqu ymmword ptr [rdi + r9 + 32], ymm5
+
+    inc ecx
+    cmp ecx, 8
+    jb .Lbma_loop
+
+    vzeroupper
+    ret
+
 .global poly_basemul_montgomery
 poly_basemul_montgomery:
+    push rdi
+    push rsi
+    push rdx
+    call cpuid_detect_isa
+    pop rdx
+    pop rsi
+    pop rdi
+    test eax, 4
+    jnz poly_basemul_avx2
+    jmp poly_basemul_scalar
+
+# void poly_basemul_scalar(int16_t r[256] /*rdi*/, const int16_t a[256] /*rsi*/, const int16_t b[256] /*rdx*/)
+.global poly_basemul_scalar
+poly_basemul_scalar:
     push rbx
     push rbp
     push r12
@@ -889,9 +991,39 @@ poly_basemul_montgomery:
     pop rbx
     ret
 
-# void poly_reduce(int16_t r[256] /*rdi*/) — Barrett reduce all 256 coeffs
+# void poly_reduce_avx2(int16_t r[256] /*rdi*/) — 16-lane AVX2 Barrett reduce (bit-exact!)
+.global poly_reduce_avx2
+poly_reduce_avx2:
+    vmovdqa ymm0, ymmword ptr [rip + vec_q]
+    vmovdqa ymm2, ymmword ptr [rip + vec_v]
+    vmovdqa ymm3, ymmword ptr [rip + vec_512]
+    xor ecx, ecx
+.Lpra_loop:
+    vmovdqu ymm4, ymmword ptr [rdi + rcx]
+    vpmulhw ymm5, ymm4, ymm2
+    vpaddw  ymm5, ymm5, ymm3
+    vpsraw  ymm5, ymm5, 10
+    vpmullw ymm5, ymm5, ymm0
+    vpsubw  ymm4, ymm4, ymm5
+    vmovdqu ymmword ptr [rdi + rcx], ymm4
+    add ecx, 32
+    cmp ecx, 512
+    jb .Lpra_loop
+    vzeroupper
+    ret
+
+# void poly_reduce(int16_t r[256] /*rdi*/) — CPUID-dispatched Barrett reduce
 .global poly_reduce
 poly_reduce:
+    push rdi
+    call cpuid_detect_isa
+    pop rdi
+    test eax, 4
+    jnz poly_reduce_avx2
+    jmp poly_reduce_scalar
+
+.global poly_reduce_scalar
+poly_reduce_scalar:
     xor ecx, ecx
 .Lpr_loop:
     cmp ecx, 256
@@ -909,9 +1041,39 @@ poly_reduce:
 .Lpr_done:
     ret
 
-# void poly_tomont(int16_t r[256] /*rdi*/) — multiply by R^2 mod Q = 1353 in Mont
+# void poly_tomont_avx2(int16_t r[256] /*rdi*/) — 16-lane AVX2 multiply by R^2 mod Q = 1353
+.global poly_tomont_avx2
+poly_tomont_avx2:
+    vmovdqa ymm0, ymmword ptr [rip + vec_q]
+    vmovdqa ymm1, ymmword ptr [rip + vec_qinv]
+    vmovdqa ymm2, ymmword ptr [rip + vec_r2]
+    xor ecx, ecx
+.Lptma_loop:
+    vmovdqu ymm4, ymmword ptr [rdi + rcx]
+    vpmullw ymm5, ymm4, ymm2
+    vpmulhw ymm6, ymm4, ymm2
+    vpmullw ymm5, ymm5, ymm1
+    vpmulhw ymm5, ymm5, ymm0
+    vpsubw  ymm4, ymm6, ymm5
+    vmovdqu ymmword ptr [rdi + rcx], ymm4
+    add ecx, 32
+    cmp ecx, 512
+    jb .Lptma_loop
+    vzeroupper
+    ret
+
+# void poly_tomont(int16_t r[256] /*rdi*/) — CPUID-dispatched Montgomery R^2 scale
 .global poly_tomont
 poly_tomont:
+    push rdi
+    call cpuid_detect_isa
+    pop rdi
+    test eax, 4
+    jnz poly_tomont_avx2
+    jmp poly_tomont_scalar
+
+.global poly_tomont_scalar
+poly_tomont_scalar:
     xor ecx, ecx
 .Lptm_loop:
     cmp ecx, 256
@@ -930,9 +1092,36 @@ poly_tomont:
 .Lptm_done:
     ret
 
+.global poly_add_avx2
+poly_add_avx2:
+    xor ecx, ecx
+.Lpaa_loop:
+    vmovdqu ymm4, ymmword ptr [rsi + rcx]
+    vmovdqu ymm5, ymmword ptr [rdx + rcx]
+    vpaddw  ymm4, ymm4, ymm5
+    vmovdqu ymmword ptr [rdi + rcx], ymm4
+    add ecx, 32
+    cmp ecx, 512
+    jb .Lpaa_loop
+    vzeroupper
+    ret
+
 # void poly_add(int16_t r[256] /*rdi*/, const int16_t a[256] /*rsi*/, const int16_t b[256] /*rdx*/)
 .global poly_add
 poly_add:
+    push rdi
+    push rsi
+    push rdx
+    call cpuid_detect_isa
+    pop rdx
+    pop rsi
+    pop rdi
+    test eax, 4
+    jnz poly_add_avx2
+    jmp poly_add_scalar
+
+.global poly_add_scalar
+poly_add_scalar:
     xor ecx, ecx
 .Lpa_loop:
     cmp ecx, 256
@@ -945,9 +1134,36 @@ poly_add:
 .Lpa_done:
     ret
 
+.global poly_sub_avx2
+poly_sub_avx2:
+    xor ecx, ecx
+.Lpsa_loop:
+    vmovdqu ymm4, ymmword ptr [rsi + rcx]
+    vmovdqu ymm5, ymmword ptr [rdx + rcx]
+    vpsubw  ymm4, ymm4, ymm5
+    vmovdqu ymmword ptr [rdi + rcx], ymm4
+    add ecx, 32
+    cmp ecx, 512
+    jb .Lpsa_loop
+    vzeroupper
+    ret
+
 # void poly_sub(int16_t r[256] /*rdi*/, const int16_t a[256] /*rsi*/, const int16_t b[256] /*rdx*/)
 .global poly_sub
 poly_sub:
+    push rdi
+    push rsi
+    push rdx
+    call cpuid_detect_isa
+    pop rdx
+    pop rsi
+    pop rdi
+    test eax, 4
+    jnz poly_sub_avx2
+    jmp poly_sub_scalar
+
+.global poly_sub_scalar
+poly_sub_scalar:
     xor ecx, ecx
 .Lps_loop:
     cmp ecx, 256

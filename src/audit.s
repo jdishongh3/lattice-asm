@@ -29,6 +29,18 @@ kat_shake256_abc:
     .byte 0x48,0x33,0x66,0x60,0x13,0x60,0xa8,0x77,0x1c,0x68,0x63,0x08,0x0c,0xc4,0x11,0x4d
     .byte 0x8d,0xb4,0x45,0x30,0xf8,0xf1,0xe1,0xee,0x4f,0x94,0xea,0x37,0xe7,0x8b,0x57,0x39
 
+# Official NIST FIPS 202 KAT: SHA3-256("") and multi-block SHA3-256(0xa3 * 200)
+kat_sha3_256_empty:
+    .byte 0xa7,0xff,0xc6,0xf8,0xbf,0x1e,0xd7,0x66,0x51,0xc1,0x47,0x56,0xa0,0x61,0xd6,0x62
+    .byte 0xf5,0x80,0xff,0x4d,0xe4,0x3b,0x49,0xfa,0x82,0xd8,0x0a,0x4b,0x80,0xf8,0x43,0x4a
+
+kat_sha3_256_200xa3:
+    .byte 0x79,0xf3,0x8a,0xde,0xc5,0xc2,0x03,0x07,0xa9,0x8e,0xf7,0x6e,0x83,0x24,0xaf,0xbf
+    .byte 0xd4,0x6c,0xfd,0x81,0xb2,0x2e,0x39,0x73,0xc6,0x5f,0xa1,0xbd,0x9d,0xe3,0x17,0x87
+
+kat_msg_200xa3:
+    .fill 200, 1, 0xa3
+
 # Cross-verified NIST FIPS 203 ML-KEM-768 KAT (OpenSSL 3.6.5 == Go 1.27.5 crypto/mlkem!)
 # Deterministic inputs: d=00..1f, z=20..3f, m=40..5f
 kat_seed64:
@@ -349,10 +361,10 @@ lattice_run_dudect:
     push r13
     push r14
     push r15
-    sub rsp, 104
-    # [rsp+ 0] = mean0 (double), [rsp+ 8] = m2_0 (double), [rsp+16] = n0 (u64)
-    # [rsp+24] = mean1 (double), [rsp+32] = m2_1 (double), [rsp+40] = n1 (u64)
-    # [rsp+48] = cap (u64), [rsp+56] = t_x100 (u64), [rsp+64] = verbose (u64)
+    sub rsp, 136
+    # [rsp+ 0..47] = cap1 stats (mean0, m2_0, n0, mean1, m2_1, n1)
+    # [rsp+48] = cap1 (u64), [rsp+56] = t_x100 (u64), [rsp+64] = verbose (u64)
+    # [rsp+72..119] = cap2 stats (mean0, m2_0, n0, mean1, m2_1, n1)
 
     mov qword ptr [rsp + 64], rdi
 
@@ -458,117 +470,62 @@ lattice_run_dudect:
     jmp .Ldud_collect
 
 .Ldud_crop:
-    # Standard Dudect preprocessing: trim OS-interrupt outliers above 1.25 * min_sample
-    # (cap = min_sample + (min_sample >> 2))
+    # Multi-threshold fail-closed Dudect preprocessing:
+    #   Pass 1 (cap1 = 1.25 * min): tight OS-noise crop for high sensitivity
+    #   Pass 2 (cap2 = 2.00 * min): wide crop preventing asymmetric tail-truncation masking!
+    #   Fail-closed gate: if <256 samples survive cap2 in either class, return 9999 (FAIL)!
     mov rax, rbp
     shr rax, 2
     add rax, rbp
-    mov qword ptr [rsp + 48], rax
+    mov qword ptr [rsp + 48], rax   # cap1 = 1.25 * min
+    lea rdi, [rsp + 0]
+    mov rsi, rax
+    call .Ldud_eval_cap
+    mov r12, rax                    # t1_x100
+    mov r13, qword ptr [rsp + 16]   # n0_1
+    mov rbx, qword ptr [rsp + 40]   # n1_1
 
-    # Welford online mean + M2 for Class 0 (g_t0_samples)
-    xorpd xmm0, xmm0            # mean0 = 0.0
-    xorpd xmm1, xmm1            # m2_0 = 0.0
-    xor ebx, ebx                # n0 = 0
-    xor ecx, ecx                # i = 0..1023
-    mov rdx, qword ptr [rsp + 48]
-.Lw0_loop:
-    cmp ecx, 1024
-    jae .Lw0_done
-    mov rax, qword ptr [r14 + rcx*8]
-    cmp rax, rdx
-    ja .Lw0_skip
-    inc rbx
-    cvtsi2sd xmm2, rax          # x
-    movapd xmm3, xmm2
-    subsd xmm3, xmm0            # delta = x - mean
-    cvtsi2sd xmm4, rbx          # n
-    movapd xmm5, xmm3
-    divsd xmm5, xmm4            # delta / n
-    addsd xmm0, xmm5            # mean += delta / n
-    subsd xmm2, xmm0            # delta2 = x - new_mean
-    mulsd xmm3, xmm2
-    addsd xmm1, xmm3            # m2 += delta * delta2
-.Lw0_skip:
-    inc ecx
-    jmp .Lw0_loop
-.Lw0_done:
-    movsd qword ptr [rsp + 0], xmm0
-    movsd qword ptr [rsp + 8], xmm1
-    mov qword ptr [rsp + 16], rbx
+    # Save Pass 1 display metrics [mean0, n0, mean1, n1] into [rsp+72..96]?
+    # Wait: let's evaluate cap2 in a separate 48B scratch or save Pass 1 stats first!
+    # Actually allocate enough space: use [rsp+0..47] for cap1, evaluate cap2 into [rsp+72..119]
+    # (We expand frame to 136 bytes below!)
+    mov rax, rbp
+    shl rax, 1                      # cap2 = 2.0 * min
+    lea rdi, [rsp + 72]
+    mov rsi, rax
+    call .Ldud_eval_cap             # rax = t2_x100; [rsp+88]=n0_2, [rsp+112]=n1_2
 
-    # Welford online mean + M2 for Class 1 (g_t1_samples)
-    xorpd xmm0, xmm0            # mean1 = 0.0
-    xorpd xmm1, xmm1            # m2_1 = 0.0
-    xor ebx, ebx                # n1 = 0
-    xor ecx, ecx
-    mov rdx, qword ptr [rsp + 48]
-.Lw1_loop:
-    cmp ecx, 1024
-    jae .Lw1_done
-    mov rax, qword ptr [r15 + rcx*8]
-    cmp rax, rdx
-    ja .Lw1_skip
-    inc rbx
-    cvtsi2sd xmm2, rax
-    movapd xmm3, xmm2
-    subsd xmm3, xmm0
-    cvtsi2sd xmm4, rbx
-    movapd xmm5, xmm3
-    divsd xmm5, xmm4
-    addsd xmm0, xmm5
-    subsd xmm2, xmm0
-    mulsd xmm3, xmm2
-    addsd xmm1, xmm3
-.Lw1_skip:
-    inc ecx
-    jmp .Lw1_loop
-.Lw1_done:
-    movsd qword ptr [rsp + 24], xmm0
-    movsd qword ptr [rsp + 32], xmm1
-    mov qword ptr [rsp + 40], rbx
+    # Fail-closed retention gate on wide cap2: require >= 256 samples per class!
+    cmp qword ptr [rsp + 88], 256
+    jb .Ldud_fail_closed
+    cmp qword ptr [rsp + 112], 256
+    jb .Ldud_fail_closed
 
-    # Compute Welch's |t| = |mean0 - mean1| / sqrt(var0/n0 + var1/n1)
-    # var_i = m2_i / (n_i - 1)
-    mov rax, qword ptr [rsp + 16]   # n0
-    cmp rax, 2
-    jb .Ldud_zero_t
-    mov rdx, qword ptr [rsp + 40]   # n1
-    cmp rdx, 2
-    jb .Ldud_zero_t
-
-    # se0 = m2_0 / ((n0 - 1) * n0)
-    lea rcx, [rax - 1]
-    cvtsi2sd xmm2, rcx
-    cvtsi2sd xmm3, rax
-    mulsd xmm2, xmm3
-    movsd xmm4, qword ptr [rsp + 8]
-    divsd xmm4, xmm2                # var0 / n0
-
-    lea rcx, [rdx - 1]
-    cvtsi2sd xmm2, rcx
-    cvtsi2sd xmm3, rdx
-    mulsd xmm2, xmm3
-    movsd xmm5, qword ptr [rsp + 32]
-    divsd xmm5, xmm2                # var1 / n1
-
-    addsd xmm4, xmm5
-    addsd xmm4, qword ptr [rip + dbl_eps]
-    sqrtsd xmm4, xmm4               # denom = sqrt(se0 + se1)
-
-    movsd xmm0, qword ptr [rsp + 0]
-    subsd xmm0, qword ptr [rsp + 24]
-    # abs(xmm0) via sign-bit mask
-    movq rax, xmm0
-    btr rax, 63
-    movq xmm0, rax
-    divsd xmm0, xmm4                # |t|
-    mulsd xmm0, qword ptr [rip + dbl_hundred]
-    cvttsd2si rax, xmm0             # |t| * 100
-    mov qword ptr [rsp + 56], rax
+    # If tight cap1 retained >= 512 in BOTH classes, take max(t1, t2) and report cap1 stats;
+    # otherwise (asymmetric crop / wide spread), use cap2 stats and t2!
+    cmp r13, 512
+    jb .Ldud_use_cap2
+    cmp rbx, 512
+    jb .Ldud_use_cap2
+    cmp rax, r12
+    cmova r12, rax                  # max(t1, t2)
+    mov qword ptr [rsp + 56], r12
     jmp .Ldud_print
 
-.Ldud_zero_t:
-    mov qword ptr [rsp + 56], 0
+.Ldud_use_cap2:
+    mov qword ptr [rsp + 56], rax
+    movsd xmm0, qword ptr [rsp + 72]
+    movsd qword ptr [rsp + 0], xmm0
+    mov rdx, qword ptr [rsp + 88]
+    mov qword ptr [rsp + 16], rdx
+    movsd xmm0, qword ptr [rsp + 96]
+    movsd qword ptr [rsp + 24], xmm0
+    mov rdx, qword ptr [rsp + 112]
+    mov qword ptr [rsp + 40], rdx
+    jmp .Ldud_print
+
+.Ldud_fail_closed:
+    mov qword ptr [rsp + 56], 9999  # FAIL-CLOSED sentinel (99.99 >= 4.50)
 
 .Ldud_print:
     cmp qword ptr [rsp + 64], 0
@@ -615,13 +572,116 @@ lattice_run_dudect:
 
 .Ldud_ret:
     mov rax, qword ptr [rsp + 56]
-    add rsp, 104
+    add rsp, 136
     pop r15
     pop r14
     pop r13
     pop r12
     pop rbp
     pop rbx
+    ret
+
+# Local helper: .Ldud_eval_cap(double_stats_48B *out /*rdi*/, uint64_t cap /*rsi*/) -> t_x100 (clamped <= 9999)
+# Expects r14 = &g_t0_samples, r15 = &g_t1_samples. Writes [out+0]=mean0, [8]=m2_0, [16]=n0, [24]=mean1, [32]=m2_1, [40]=n1.
+.Ldud_eval_cap:
+    # Welford online mean + M2 for Class 0
+    xorpd xmm0, xmm0            # mean0
+    xorpd xmm1, xmm1            # m2_0
+    xor r8d, r8d                # n0
+    xor ecx, ecx                # i = 0..1023
+.Lw0_loop:
+    cmp ecx, 1024
+    jae .Lw0_done
+    mov rax, qword ptr [r14 + rcx*8]
+    cmp rax, rsi
+    ja .Lw0_skip
+    inc r8
+    cvtsi2sd xmm2, rax
+    movapd xmm3, xmm2
+    subsd xmm3, xmm0
+    cvtsi2sd xmm4, r8
+    movapd xmm5, xmm3
+    divsd xmm5, xmm4
+    addsd xmm0, xmm5
+    subsd xmm2, xmm0
+    mulsd xmm3, xmm2
+    addsd xmm1, xmm3
+.Lw0_skip:
+    inc ecx
+    jmp .Lw0_loop
+.Lw0_done:
+    movsd qword ptr [rdi + 0], xmm0
+    movsd qword ptr [rdi + 8], xmm1
+    mov qword ptr [rdi + 16], r8
+
+    # Welford online mean + M2 for Class 1
+    xorpd xmm0, xmm0            # mean1
+    xorpd xmm1, xmm1            # m2_1
+    xor r9d, r9d                # n1
+    xor ecx, ecx
+.Lw1_loop:
+    cmp ecx, 1024
+    jae .Lw1_done
+    mov rax, qword ptr [r15 + rcx*8]
+    cmp rax, rsi
+    ja .Lw1_skip
+    inc r9
+    cvtsi2sd xmm2, rax
+    movapd xmm3, xmm2
+    subsd xmm3, xmm0
+    cvtsi2sd xmm4, r9
+    movapd xmm5, xmm3
+    divsd xmm5, xmm4
+    addsd xmm0, xmm5
+    subsd xmm2, xmm0
+    mulsd xmm3, xmm2
+    addsd xmm1, xmm3
+.Lw1_skip:
+    inc ecx
+    jmp .Lw1_loop
+.Lw1_done:
+    movsd qword ptr [rdi + 24], xmm0
+    movsd qword ptr [rdi + 32], xmm1
+    mov qword ptr [rdi + 40], r9
+
+    # Fail-closed if fewer than 2 samples survived in either class!
+    cmp r8, 2
+    jb .Ldec_fail
+    cmp r9, 2
+    jb .Ldec_fail
+
+    lea rcx, [r8 - 1]
+    cvtsi2sd xmm2, rcx
+    cvtsi2sd xmm3, r8
+    mulsd xmm2, xmm3
+    movsd xmm4, qword ptr [rdi + 8]
+    divsd xmm4, xmm2                # var0 / n0
+
+    lea rcx, [r9 - 1]
+    cvtsi2sd xmm2, rcx
+    cvtsi2sd xmm3, r9
+    mulsd xmm2, xmm3
+    movsd xmm5, qword ptr [rdi + 32]
+    divsd xmm5, xmm2                # var1 / n1
+
+    addsd xmm4, xmm5
+    addsd xmm4, qword ptr [rip + dbl_eps]
+    sqrtsd xmm4, xmm4
+
+    movsd xmm0, qword ptr [rdi + 0]
+    subsd xmm0, qword ptr [rdi + 24]
+    movq rax, xmm0
+    btr rax, 63
+    movq xmm0, rax
+    divsd xmm0, xmm4
+    mulsd xmm0, qword ptr [rip + dbl_hundred]
+    cvttsd2si rax, xmm0
+    # Clamp negative/NaN (0x8000000000000000) or > 9999 to 9999 (fail-closed!)
+    cmp rax, 9999
+    jbe .Ldec_ret
+.Ldec_fail:
+    mov eax, 9999
+.Ldec_ret:
     ret
 
 # ==============================================================================
@@ -683,7 +743,7 @@ lattice_run_bench:
     add rax, qword ptr [rsp + 24]
     sub rax, qword ptr [rsp + 8]
     cmp rax, 1
-    jae .Lb_ns_ok
+    jge .Lb_ns_ok
     mov eax, 1
 .Lb_ns_ok:
     mov r13, rax                    # elapsed_ns
@@ -737,7 +797,7 @@ lattice_run_bench:
     add rax, qword ptr [rsp + 24]
     sub rax, qword ptr [rsp + 8]
     cmp rax, 1
-    jae .Lb_na_ok
+    jge .Lb_na_ok
     mov eax, 1
 .Lb_na_ok:
     mov r13, rax
@@ -857,16 +917,17 @@ lattice_run_bench:
     pop rbx
     ret
 
-# Local helper: prints label (rdi), us/op (fixed2), ops/sec, cyc/op using [rsp+8..39] & r12
+# Local helper: prints label (rdi), us/op (fixed2), ops/sec, cyc/op using caller [rsp+16..47] & r12
 .Lb_print_op500:
+    sub rsp, 8                  # 16-byte stack alignment before calls!
     call print_cstr
-    mov rax, qword ptr [rsp + 24]   # ts1.sec (+8 return addr shift!)
-    sub rax, qword ptr [rsp + 8]    # ts0.sec
+    mov rax, qword ptr [rsp + 32]   # ts1.sec (+8 ret +8 align = +16 shift!)
+    sub rax, qword ptr [rsp + 16]   # ts0.sec
     imul rax, rax, 1000000000
-    add rax, qword ptr [rsp + 32]
-    sub rax, qword ptr [rsp + 16]
+    add rax, qword ptr [rsp + 40]
+    sub rax, qword ptr [rsp + 24]
     cmp rax, 1
-    jae .Lbpo_ok
+    jge .Lbpo_ok
     mov eax, 1
 .Lbpo_ok:
     mov r13, rax                    # elapsed_ns
@@ -902,6 +963,7 @@ lattice_run_bench:
 
     lea rdi, [rip + s_b_cycop]
     call print_cstr
+    add rsp, 8
     ret
 
 # ==============================================================================
@@ -967,13 +1029,57 @@ lattice_run_chaos:
     call ct_mem_eq_mask
     and ebx, eax
 
+    # Empty-input SHA3-256("") & multi-block (>136B rate) SHA3-256(0xa3*200) FIPS 202 KATs
+    lea rdi, [rsp + 0]
+    lea rsi, [rip + str_abc]
+    xor edx, edx
+    call sha3_256
+    lea rdi, [rsp + 0]
+    lea rsi, [rip + kat_sha3_256_empty]
+    mov edx, 32
+    call ct_mem_eq_mask
+    and ebx, eax
+
+    lea rdi, [rsp + 0]
+    lea rsi, [rip + kat_msg_200xa3]
+    mov edx, 200
+    call sha3_256
+    lea rdi, [rsp + 0]
+    lea rsi, [rip + kat_sha3_256_200xa3]
+    mov edx, 32
+    call ct_mem_eq_mask
+    and ebx, eax
+
+    # Verify 4-way AVX2 mlkem_prf_eta2_x4 == 4x scalar mlkem_prf_eta2 bit-exact parity!
+    lea rdi, [rip + g_poly_a]       # 512B out_x4
+    lea rsi, [rip + kat_seed64]
+    mov edx, 0
+    call mlkem_prf_eta2_x4
+    xor ebp, ebp
+.L01_prf4:
+    mov eax, ebp
+    shl eax, 7
+    lea rdi, [rip + g_poly_b]
+    add rdi, rax                    # 512B out_scalar
+    lea rsi, [rip + kat_seed64]
+    mov edx, ebp
+    call mlkem_prf_eta2
+    inc ebp
+    cmp ebp, 4
+    jb .L01_prf4
+    lea rdi, [rip + g_poly_a]
+    lea rsi, [rip + g_poly_b]
+    mov edx, 512
+    call ct_mem_eq_mask
+    and ebx, eax
+
     xor edi, edi
     cmp ebx, 0xFF
     sete dil
     lea rsi, [rip + s_lat01]
     call print_case
 
-    # --- LAT-02: Scalar vs 256-Bit AVX2 NTT + InvNTT Bit-Exact Parity ---
+    # --- LAT-02: Scalar vs 256-Bit AVX2 NTT + InvNTT + BaseMul + Negacyclic Ring Product ---
     lea r12, [rip + g_poly_a]
     lea r13, [rip + g_poly_b]
     lea r14, [rip + g_poly_c]
@@ -981,9 +1087,15 @@ lattice_run_chaos:
 .L02_init:
     cmp ecx, 256
     jae .L02_run
-    imul eax, ecx, 29
+    imul eax, ecx, 37
     add eax, 17
-    and eax, 0x7FF              # coeffs in [0, 2047]
+    and eax, 0xFFF
+    # Map into full signed range [-1664, +3328] covering negative & high-modulus coeffs
+    sub eax, 1664
+    cmp eax, 3328
+    jle .L02_st
+    sub eax, 3329
+.L02_st:
     mov word ptr [r12 + rcx*2], ax
     mov word ptr [r13 + rcx*2], ax
     mov word ptr [r14 + rcx*2], ax
@@ -1010,6 +1122,25 @@ lattice_run_chaos:
     call ct_mem_eq_mask
     mov ebx, eax
 
+    # Verify poly_basemul_scalar == poly_basemul_avx2 bit-exactness on NTT poly!
+    call cpuid_detect_isa
+    test eax, 4
+    jz .L02_bm_skip
+    lea rdi, [rip + g_ct]           # temp 512B scalar basemul out
+    mov rsi, r12
+    mov rdx, r13
+    call poly_basemul_scalar
+    lea rdi, [rip + g_ct_bad]       # temp 512B avx2 basemul out
+    mov rsi, r12
+    mov rdx, r13
+    call poly_basemul_avx2
+    lea rdi, [rip + g_ct]
+    lea rsi, [rip + g_ct_bad]
+    mov edx, 512
+    call ct_mem_eq_mask
+    and ebx, eax
+.L02_bm_skip:
+
     # Inverse NTT parity + roundtrip check (invntt(ntt(p)) == p*R mod Q; tomont^-1 via fqmul(1)!)
     mov rdi, r12
     call invntt_scalar
@@ -1030,25 +1161,59 @@ lattice_run_chaos:
     call ct_mem_eq_mask
     and ebx, eax
 
-    # Verify roundtrip: fqmul_scalar(r12[i], 1) mod Q == original r14[i]!
-    xor ecx, ecx
+    # Verify roundtrip: fqmul_scalar(r12[i], 1) mod Q == csubq_positive(r14[i])!
+    xor ebp, ebp                    # use callee-saved ebp (keeps 16-byte stack alignment!)
 .L02_rt:
-    cmp ecx, 256
-    jae .L02_done
-    push rcx
-    movzx edi, word ptr [r12 + rcx*2]
+    cmp ebp, 256
+    jae .L02_ring
+    movzx edi, word ptr [r12 + rbp*2]
     mov esi, 1
     call fqmul_scalar
     mov edi, eax
     call csubq_positive
-    pop rcx
-    movzx edx, word ptr [r14 + rcx*2]
-    cmp eax, edx
+    mov r10d, eax
+    movzx edi, word ptr [r14 + rbp*2]
+    call csubq_positive
+    cmp eax, r10d
     je .L02_rt_next
     xor ebx, ebx
 .L02_rt_next:
-    inc ecx
+    inc ebp
     jmp .L02_rt
+
+.L02_ring:
+    # Real negacyclic ring product in Z_3329[X]/(X^256 + 1):
+    # p(X) = 1 + X^128 -> p(X)^2 = 1 + 2*X^128 + X^256 === 2*X^128 (mod X^256 + 1)!
+    mov rdi, r12
+    mov esi, 512
+    call ct_zeroize
+    mov word ptr [r12 + 0], 1
+    mov word ptr [r12 + 256], 1     # coeff 128 -> byte offset 256
+    mov rdi, r12
+    call poly_ntt
+    mov rdi, r13
+    mov rsi, r12
+    mov rdx, r12
+    call poly_basemul_montgomery    # introduces R^-1, canceled by invntt's F_INV = R^2/128!
+    mov rdi, r13
+    call poly_invntt
+    xor ebp, ebp
+.L02_ring_chk:
+    cmp ebp, 256
+    jae .L02_done
+    movzx edi, word ptr [r13 + rbp*2]
+    call csubq_positive
+    xor edx, edx
+    cmp ebp, 128
+    jne .L02_ring_cmp
+    mov edx, 2
+.L02_ring_cmp:
+    cmp eax, edx
+    je .L02_ring_next
+    xor ebx, ebx
+.L02_ring_next:
+    inc ebp
+    jmp .L02_ring_chk
 
 .L02_done:
     xor edi, edi
@@ -1102,13 +1267,21 @@ lattice_run_chaos:
     lea rsi, [rip + s_lat04]
     call print_case
 
-    # --- LAT-05: FIPS 203 §7.2 Malformed ek Rejection (coeff=3329 & 4095) ---
-    # Corrupt first 12-bit coeff of g_ek to 3329 = 0x0D01 (b0=0x01, b1 low nibble=0x0D)
-    mov byte ptr [rip + g_ek + 0], 0x01
-    mov al, byte ptr [rip + g_ek + 1]
+    # --- LAT-05: FIPS 203 §7.2 Malformed ek Rejection (coeff=3329 & 4095, boundary 3328 ok) ---
+    # First confirm boundary max valid coeff=3328 (0x0D00) passes mlkem768_check_ek!
+    mov r13b, byte ptr [rip + g_ek + 0]
+    mov r14b, byte ptr [rip + g_ek + 1]
+    mov byte ptr [rip + g_ek + 0], 0x00
+    mov al, r14b
     and al, 0xF0
     or al, 0x0D
     mov byte ptr [rip + g_ek + 1], al
+    lea rdi, [rip + g_ek]
+    call mlkem768_check_ek
+    mov ebx, eax                    # expect 0 (valid boundary 3328!)
+
+    # Corrupt first 12-bit coeff of g_ek to 3329 = 0x0D01 (b0=0x01, b1 low nibble=0x0D)
+    mov byte ptr [rip + g_ek + 0], 0x01
     lea rdi, [rip + g_ct]
     lea rsi, [rip + g_ss1]
     lea rdx, [rip + g_ek]
@@ -1116,9 +1289,15 @@ lattice_run_chaos:
     call mlkem768_encaps_derand
     mov r12d, eax                   # expect -1
 
-    # Also test coeff = 4095 = 0xFFF at the last coeff of poly 2
-    mov byte ptr [rip + g_ek + 0], 0x00
-    mov byte ptr [rip + g_ek + 1], 0x00
+    # Restore coeff 0 & test odd-index coeff = 3329 (0x0D01) and 4095 (0xFFF) at end of poly 2
+    mov byte ptr [rip + g_ek + 0], r13b
+    mov byte ptr [rip + g_ek + 1], r14b
+    mov byte ptr [rip + g_ek + 1150], 0x10  # c1 low nibble = 0x1
+    mov byte ptr [rip + g_ek + 1151], 0xD0  # c1 high byte  = 0xD0 -> c1 = 0xD01 = 3329!
+    lea rdi, [rip + g_ek]
+    call mlkem768_check_ek
+    mov ebp, eax                    # expect -1
+
     mov byte ptr [rip + g_ek + 1150], 0xFF
     mov byte ptr [rip + g_ek + 1151], 0xFF
     lea rdi, [rip + g_ct]
@@ -1127,7 +1306,11 @@ lattice_run_chaos:
     lea rcx, [rip + kat_msg32]
     call mlkem768_encaps_derand
     xor edi, edi
+    test ebx, ebx
+    jnz .L05_rep
     cmp r12d, -1
+    jne .L05_rep
+    cmp ebp, -1
     jne .L05_rep
     cmp eax, -1
     jne .L05_rep
@@ -1176,8 +1359,18 @@ lattice_run_chaos:
     lea rsi, [rip + s_lat06]
     call print_case
 
-    # --- LAT-07: Corrupted dk / H(ek) Tamper -> Implicit Rejection ---
-    xor byte ptr [rip + g_dk + 2336], 0x01  # flip 1 bit in stored H(ek) inside dk!
+    # --- LAT-07: Corrupted dk / H(ek) Tamper & §7.3 Check & Embedded ek>=3329 Zero-CT Guard ---
+    # 1. Valid dk passes mlkem768_check_dk
+    lea rdi, [rip + g_dk]
+    call mlkem768_check_dk
+    mov ebx, eax                    # expect 0
+
+    # 2. Flip 1 bit in stored H(ek) inside dk: mlkem768_check_dk must reject (-1) AND
+    #    mlkem768_decaps must NOT return valid K!
+    xor byte ptr [rip + g_dk + 2336], 0x01
+    lea rdi, [rip + g_dk]
+    call mlkem768_check_dk
+    mov r12d, eax                   # expect -1
     lea rdi, [rip + g_ss_bad]
     lea rsi, [rip + g_ct]
     lea rdx, [rip + g_dk]
@@ -1187,9 +1380,58 @@ lattice_run_chaos:
     lea rsi, [rip + g_ss1]
     mov edx, 32
     call ct_mem_eq_mask
+    mov r13d, eax                   # expect 0x00
+
+    # 3. Regression guard: corrupt embedded ek coeff[0]=3329 inside dk + all-zero ct!
+    #    mlkem768_check_dk must reject (-1) AND mlkem768_decaps must return exact K_bar (NOT K')!
+    mov r14b, byte ptr [rip + g_dk + 1152]
+    mov bpl, byte ptr [rip + g_dk + 1153]
+    mov byte ptr [rip + g_dk + 1152], 0x01
+    mov al, bpl
+    and al, 0xF0
+    or al, 0x0D
+    mov byte ptr [rip + g_dk + 1153], al
+    lea rdi, [rip + g_dk]
+    call mlkem768_check_dk
+    and r12d, eax                   # expect BOTH check_dk calls returned -1!
+    lea rdi, [rip + g_ct_bad]
+    mov esi, 1088
+    call ct_zeroize                 # all-zero ciphertext
+    lea rdi, [rip + g_ss_bad]
+    lea rsi, [rip + g_ct_bad]
+    lea rdx, [rip + g_dk]
+    call mlkem768_decaps
+    mov byte ptr [rip + g_dk + 1152], r14b  # restore
+    mov byte ptr [rip + g_dk + 1153], bpl
+    # Compute expected K_bar = SHAKE256(z || 0^1088, 32) using g_poly_a..c (1536B scratch)
+    lea rdi, [rip + g_poly_a]
+    lea rsi, [rip + g_dk + 2368]
+    mov ecx, 32
+    rep movsb
+    lea rdi, [rip + g_poly_a + 32]
+    mov esi, 1088
+    call ct_zeroize
+    lea rdi, [rsp + 0]
+    mov esi, 32
+    lea rdx, [rip + g_poly_a]
+    mov ecx, 1120
+    call shake256
+    lea rdi, [rip + g_ss_bad]
+    lea rsi, [rsp + 0]
+    mov edx, 32
+    call ct_mem_eq_mask             # expect 0xFF (exact K_bar!)
+
     xor edi, edi
-    test eax, eax
-    sete dil                        # must NOT equal valid K!
+    test ebx, ebx
+    jnz .L07_rep
+    cmp r12d, -1
+    jne .L07_rep
+    test r13d, r13d
+    jnz .L07_rep
+    cmp eax, 0xFF
+    jne .L07_rep
+    mov edi, 1
+.L07_rep:
     lea rsi, [rip + s_lat07]
     call print_case
 
@@ -1262,12 +1504,23 @@ lattice_run_chaos:
     mov esi, 4096
     call sys_munmap
 
+    # 6. Verify ct_zeroize_regs scrubs SSE2/XMM vector registers (low 128b of YMM0..15)
+    mov rax, 0xDEADBEEFCAFEBABE
+    movq xmm0, rax
+    movq xmm15, rax
+    call ct_zeroize_regs
+    movq rax, xmm0
+    movq rdx, xmm15
+    or rax, rdx                     # expect 0
+
     xor edi, edi
     test r12, r12
     jnz .L09_rep
     test r14, r14
     jnz .L09_rep
     test ebx, ebx
+    jnz .L09_rep
+    test rax, rax
     jnz .L09_rep
     mov edi, 1
     jmp .L09_rep
@@ -1331,6 +1584,14 @@ lattice_run_chaos:
     call print_fixed2
     lea rdi, [rip + s_rparen]
     call print_cstr
+
+    # Scrub global test key buffers before exiting chaos suite
+    lea rdi, [rip + g_dk]
+    mov esi, 2400
+    call ct_zeroize
+    lea rdi, [rip + g_ss1]
+    mov esi, 192
+    call ct_zeroize
 
     xor eax, eax
     cmp r15, 10

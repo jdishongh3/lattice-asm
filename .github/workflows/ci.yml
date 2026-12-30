@@ -27,11 +27,12 @@ jobs:
           make verify-elf
           make audit-ct
 
-      - name: Run CPUID, Official NIST FIPS 203 KAT, 10/10 Chaos Suite & AVX2 Benchmark
+      - name: Run CPUID, Official NIST FIPS 203 KAT, 10/10 Chaos Suite, CLI Security Tests & AVX2 Benchmark
         run: |
           ./lattice cpuid
           ./lattice kat
           ./lattice chaos
+          make test-cli
           ./lattice bench
 
       - name: Live Bilateral Interop with Go Standard Library crypto/mlkem (FIPS 203)

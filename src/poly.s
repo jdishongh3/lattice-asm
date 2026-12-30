@@ -90,6 +90,201 @@ poly_sample_ntt:
     ret
 
 # ==============================================================================
+# FIPS 203 Alg 7 (3-Way Parallel AVX2 Row Sampler):
+# void poly_sample_ntt_x3(int16_t out3[3*256] /*rdi*/, const uint8_t rho[32] /*rsi*/,
+#                         uint8_t row /*dl*/, int transpose /*ecx*/)
+# Computes A_hat[row][0..2] (transpose=0: b0=j,b1=row) or A_hat^T[row][0..2]
+# (transpose=1: b0=row,b1=j) in lockstep via 256-bit AVX2 keccak_f1600x4_avx2!
+# Bit-exact with 3x poly_sample_ntt; auto-falls back to scalar if CPU lacks AVX2.
+# ==============================================================================
+.global poly_sample_ntt_x3
+poly_sample_ntt_x3:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    push rbp
+    mov rbp, rsp
+    mov r12, rdi                # out3[3*256]
+    mov r13, rsi                # rho[32]
+    movzx r14d, dl              # row (0..2)
+    mov r15d, ecx               # transpose flag (0 or 1)
+
+    call cpuid_detect_isa
+    test eax, 4
+    jz .Lsntt3_scalar
+
+    sub rsp, 1024
+    and rsp, -32                # [rsp+0..799]=state4, [rsp+800..967]=buf168, [rsp+976..987]=ctr[0..2]
+
+    # Zeroize state4 + ctr[0..2]
+    vpxor ymm0, ymm0, ymm0
+    xor ecx, ecx
+.Lsntt3_zero:
+    vmovdqa ymmword ptr [rsp + rcx], ymm0
+    add ecx, 32
+    cmp ecx, 800
+    jb .Lsntt3_zero
+    mov qword ptr [rsp + 976], 0
+    mov dword ptr [rsp + 984], 0
+
+    # Broadcast public seed rho[0..31] into lanes 0..3
+    vpbroadcastq ymm0, qword ptr [r13 + 0]
+    vmovdqa ymmword ptr [rsp + 0], ymm0
+    vpbroadcastq ymm0, qword ptr [r13 + 8]
+    vmovdqa ymmword ptr [rsp + 32], ymm0
+    vpbroadcastq ymm0, qword ptr [r13 + 16]
+    vmovdqa ymmword ptr [rsp + 64], ymm0
+    vpbroadcastq ymm0, qword ptr [r13 + 24]
+    vmovdqa ymmword ptr [rsp + 96], ymm0
+    vzeroupper
+
+    # Setup domain-separated SHAKE128 inputs for j=0..2 (rate=168 -> byte 167 = lane 20 MSB)
+    xor ecx, ecx
+    mov r8, 0x8000000000000000
+.Lsntt3_init:
+    test r15d, r15d
+    jnz .Lsntt3_tr
+    # Normal A_hat[row][j]: b0 = j (ecx), b1 = row (r14d)
+    mov eax, r14d
+    shl eax, 8
+    or eax, ecx
+    jmp .Lsntt3_setds
+.Lsntt3_tr:
+    # Transposed A_hat^T[row][j]: b0 = row (r14d), b1 = j (ecx)
+    mov eax, ecx
+    shl eax, 8
+    or eax, r14d
+.Lsntt3_setds:
+    or eax, 0x1F0000            # SHAKE128 domain separator at byte 34
+    mov qword ptr [rsp + 128 + rcx*8], rax
+    mov qword ptr [rsp + 640 + rcx*8], r8
+    inc ecx
+    cmp ecx, 3
+    jb .Lsntt3_init
+
+.Lsntt3_round:
+    cmp dword ptr [rsp + 976], 256
+    jb .Lsntt3_perm
+    cmp dword ptr [rsp + 980], 256
+    jb .Lsntt3_perm
+    cmp dword ptr [rsp + 984], 256
+    jae .Lsntt3_done
+
+.Lsntt3_perm:
+    mov rdi, rsp
+    call keccak_f1600x4_avx2
+
+    xor r15d, r15d              # lane j = 0..2
+.Lsntt3_lane:
+    mov r13d, dword ptr [rsp + 976 + r15*4]     # ctr = ctr[j]
+    cmp r13d, 256
+    jae .Lsntt3_next_lane
+
+    # Extract 21 qwords (168B) for lane j into buf168 at [rsp + 800]
+    lea r10, [rsp + r15*8]
+    xor ecx, ecx
+.Lsntt3_ext:
+    mov rdx, rcx
+    shl rdx, 5
+    mov rax, qword ptr [r10 + rdx]
+    mov qword ptr [rsp + 800 + rcx*8], rax
+    inc ecx
+    cmp ecx, 21
+    jb .Lsntt3_ext
+
+    # Rejection sample 168 bytes into out3 + j*512
+    mov eax, r15d
+    shl eax, 9
+    lea r11, [r12 + rax]        # &out3[j][0]
+    lea r14, [rsp + 800]        # buf168
+    xor ebx, ebx                # pos = 0..165 (step 3)
+.Lsntt3_bytes:
+    cmp ebx, 168
+    jae .Lsntt3_save_ctr
+    cmp r13d, 256
+    jae .Lsntt3_save_ctr
+
+    movzx eax, byte ptr [r14 + rbx + 0]
+    movzx edx, byte ptr [r14 + rbx + 1]
+    movzx ecx, byte ptr [r14 + rbx + 2]
+    add ebx, 3
+
+    mov r8d, edx
+    and r8d, 0x0F
+    shl r8d, 8
+    or eax, r8d
+
+    shr edx, 4
+    shl ecx, 4
+    or edx, ecx
+
+    cmp eax, 3329
+    jae .Lsntt3_d2
+    mov word ptr [r11 + r13*2], ax
+    inc r13d
+    cmp r13d, 256
+    jae .Lsntt3_save_ctr
+.Lsntt3_d2:
+    cmp edx, 3329
+    jae .Lsntt3_bytes
+    mov word ptr [r11 + r13*2], dx
+    inc r13d
+    jmp .Lsntt3_bytes
+
+.Lsntt3_save_ctr:
+    mov dword ptr [rsp + 976 + r15*4], r13d
+.Lsntt3_next_lane:
+    inc r15d
+    cmp r15d, 3
+    jb .Lsntt3_lane
+    jmp .Lsntt3_round
+
+.Lsntt3_done:
+    mov rdi, rsp
+    mov esi, 992
+    call ct_zeroize
+    mov rsp, rbp
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+.Lsntt3_scalar:
+    sub rsp, 8                  # 6 pushes + 8 -> 16-byte aligned before calls
+    xor ebx, ebx                # j = 0..2
+.Lsntt3_sloop:
+    mov eax, ebx
+    shl eax, 9
+    lea rdi, [r12 + rax]
+    mov rsi, r13
+    test r15d, r15d
+    jnz .Lsntt3_str
+    mov edx, ebx
+    mov ecx, r14d
+    jmp .Lsntt3_scall
+.Lsntt3_str:
+    mov edx, r14d
+    mov ecx, ebx
+.Lsntt3_scall:
+    call poly_sample_ntt
+    inc ebx
+    cmp ebx, 3
+    jb .Lsntt3_sloop
+    mov rsp, rbp
+    pop rbp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ==============================================================================
 # FIPS 203 Alg 8: SamplePolyCBD_2 (eta = 2, 128-byte PRF output -> 256 coeffs)
 # void poly_cbd_eta2(int16_t r[256] /*rdi*/, const uint8_t buf[128] /*rsi*/)
 # Constant-time, zero branches on secret bits!
@@ -130,49 +325,56 @@ poly_cbd_eta2:
     ret
 
 # ==============================================================================
+# Inlined Branchless Canonical Reduction [int16 -> [0, 3328]] into rax (clobbers rcx, rdx)
+# Zero call/ret overhead, zero div/idiv, exhaustively verified across all 65,536 int16!
+# ==============================================================================
+.macro CSUBQ_POS_EAX src_mem
+    movsx ecx, word ptr \src_mem
+    imul eax, ecx, 20159
+    sar eax, 16
+    add eax, 512
+    sar eax, 10
+    imul eax, eax, 3329
+    sub ecx, eax
+    movsx eax, cx
+    mov edx, eax
+    sar edx, 31
+    and edx, 3329
+    add eax, edx
+.endm
+
+# ==============================================================================
 # FIPS 203 ByteEncode_12: int16[256] -> uint8[384] (reduced canonically to [0,3328])
 # void poly_tobytes_12(uint8_t out[384] /*rdi*/, const int16_t a[256] /*rsi*/)
 # ==============================================================================
 .global poly_tobytes_12
 poly_tobytes_12:
-    push rbx
-    push r12
-    push r13
-    push r14
-
-    mov r12, rdi                # out
-    mov r13, rsi                # a
-    xor ebx, ebx                # i = 0..127 (pairs -> 3 bytes each)
+    xor r9d, r9d                # i = 0..127 (pairs -> 3 bytes each), leaf function!
 
 .Ltb12_loop:
-    cmp ebx, 128
+    cmp r9d, 128
     jae .Ltb12_done
-    movzx edi, word ptr [r13 + rbx*4 + 0]
-    call csubq_positive
-    mov r14d, eax               # t0 in [0, 3328]
+    CSUBQ_POS_EAX [rsi + r9*4 + 0]
+    mov r10d, eax               # t0 in [0, 3328]
 
-    movzx edi, word ptr [r13 + rbx*4 + 2]
-    call csubq_positive         # eax = t1 in [0, 3328]
+    CSUBQ_POS_EAX [rsi + r9*4 + 2]
+    # eax = t1 in [0, 3328]
 
-    lea rcx, [rbx + rbx*2]      # 3 * i
-    mov byte ptr [r12 + rcx + 0], r14b
-    mov edx, r14d
+    lea r11, [r9 + r9*2]        # 3 * i
+    mov byte ptr [rdi + r11 + 0], r10b
+    mov edx, r10d
     shr edx, 8
     mov r8d, eax
     shl r8d, 4
     or edx, r8d
-    mov byte ptr [r12 + rcx + 1], dl
+    mov byte ptr [rdi + r11 + 1], dl
     shr eax, 4
-    mov byte ptr [r12 + rcx + 2], al
+    mov byte ptr [rdi + r11 + 2], al
 
-    inc ebx
+    inc r9d
     jmp .Ltb12_loop
 
 .Ltb12_done:
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
     ret
 
 # ==============================================================================
@@ -264,49 +466,36 @@ poly_frommsg:
 # ==============================================================================
 .global poly_tomsg
 poly_tomsg:
-    push rbx
-    push r12
-    push r13
-    push r14
-
-    mov r12, rdi                # msg[32]
-    mov r13, rsi                # a[256]
-    xor ebx, ebx                # byte i = 0..31
+    xor r8d, r8d                # byte i = 0..31 (leaf function, zero call/ret!)
 
 .Ltm_byte:
-    cmp ebx, 32
+    cmp r8d, 32
     jae .Ltm_done
-    xor r14d, r14d              # packed byte
-    xor ecx, ecx                # bit j = 0..7
+    xor r9d, r9d                # packed byte
+    xor r10d, r10d              # bit j = 0..7
 .Ltm_bit:
-    mov eax, ebx
-    shl eax, 3
-    add eax, ecx
-    push rcx
-    movzx edi, word ptr [r13 + rax*2]
-    call csubq_positive         # eax in [0, 3328]
-    pop rcx
+    mov r11d, r8d
+    shl r11d, 3
+    add r11d, r10d
+    CSUBQ_POS_EAX [rsi + r11*2]
     # bit = (((c << 1) + 1664) * 20642679) >> 36 & 1
     shl rax, 1
     add rax, 1664
     imul rax, rax, 20642679
     shr rax, 36
     and eax, 1
+    mov ecx, r10d
     shl eax, cl
-    or r14d, eax
-    inc ecx
-    cmp ecx, 8
+    or r9d, eax
+    inc r10d
+    cmp r10d, 8
     jb .Ltm_bit
 
-    mov byte ptr [r12 + rbx], r14b
-    inc ebx
+    mov byte ptr [rdi + r8], r9b
+    inc r8d
     jmp .Ltm_byte
 
 .Ltm_done:
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
     ret
 
 # ==============================================================================
@@ -315,47 +504,34 @@ poly_tomsg:
 # ==============================================================================
 .global poly_compress_d4
 poly_compress_d4:
-    push rbx
-    push r12
-    push r13
-    push r14
-
-    mov r12, rdi                # out[128]
-    mov r13, rsi                # a[256]
-    xor ebx, ebx                # i = 0..127
+    xor r8d, r8d                # i = 0..127 (leaf function, zero call/ret!)
 
 .Lcd4_loop:
-    cmp ebx, 128
+    cmp r8d, 128
     jae .Lcd4_done
 
-    movzx edi, word ptr [r13 + rbx*4 + 0]
-    call csubq_positive
+    CSUBQ_POS_EAX [rsi + r8*4 + 0]
     shl rax, 4
     add rax, 1664
     imul rax, rax, 20642679
     shr rax, 36
     and eax, 0x0F
-    mov r14d, eax               # u0
+    mov r9d, eax                # u0
 
-    movzx edi, word ptr [r13 + rbx*4 + 2]
-    call csubq_positive
+    CSUBQ_POS_EAX [rsi + r8*4 + 2]
     shl rax, 4
     add rax, 1664
     imul rax, rax, 20642679
     shr rax, 36
     and eax, 0x0F
     shl eax, 4
-    or eax, r14d
-    mov byte ptr [r12 + rbx], al
+    or eax, r9d
+    mov byte ptr [rdi + r8], al
 
-    inc ebx
+    inc r8d
     jmp .Lcd4_loop
 
 .Lcd4_done:
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
     ret
 
 # ==============================================================================
@@ -386,87 +562,79 @@ poly_decompress_d4:
     ret
 
 # ==============================================================================
-# FIPS 203 ByteEncode_10(Compress_10(u[3][256])) -> uint8[960] (ZERO div!)
+# FIPS 203 ByteEncode_10(Compress_10(u[3][256])) -> uint8[960] (ZERO div, ZERO spills!)
 # void polyvec_compress_d10(uint8_t out[960] /*rdi*/, const int16_t v[3*256] /*rsi*/)
 # ==============================================================================
 .global polyvec_compress_d10
 polyvec_compress_d10:
     push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-    sub rsp, 24                 # [rsp+0..15] = t[0..3] (4 x uint32)
-
-    mov r12, rdi                # out[960]
-    mov r13, rsi                # v[768] (3 polys)
-    xor r14d, r14d              # group = 0..191 (192 groups x 4 coeffs = 768 coeffs -> 960 bytes)
+    xor r11d, r11d              # group = 0..191 (leaf function, all 4 t0..t3 in regs!)
 
 .Lcd10_grp:
-    cmp r14d, 192
+    cmp r11d, 192
     jae .Lcd10_done
 
-    xor ebx, ebx                # k = 0..3
-.Lcd10_k:
-    mov eax, r14d
-    shl eax, 2
-    add eax, ebx
-    movzx edi, word ptr [r13 + rax*2]
-    call csubq_positive
+    CSUBQ_POS_EAX [rsi + r11*8 + 0]
     shl rax, 10
     add rax, 1664
     imul rax, rax, 20642679
     shr rax, 36
     and eax, 0x3FF
-    mov dword ptr [rsp + rbx*4], eax
-    inc ebx
-    cmp ebx, 4
-    jb .Lcd10_k
+    mov r8d, eax                # t0
 
-    # Pack 4 x 10-bit values into 5 bytes at out[5 * group]
-    lea rcx, [r14 + r14*4]      # 5 * group
-    mov eax, dword ptr [rsp + 0]    # t0
-    mov edx, dword ptr [rsp + 4]    # t1
-    mov r8d, dword ptr [rsp + 8]    # t2
-    mov r9d, dword ptr [rsp + 12]   # t3
+    CSUBQ_POS_EAX [rsi + r11*8 + 2]
+    shl rax, 10
+    add rax, 1664
+    imul rax, rax, 20642679
+    shr rax, 36
+    and eax, 0x3FF
+    mov r9d, eax                # t1
 
-    mov byte ptr [r12 + rcx + 0], al
+    CSUBQ_POS_EAX [rsi + r11*8 + 4]
+    shl rax, 10
+    add rax, 1664
+    imul rax, rax, 20642679
+    shr rax, 36
+    and eax, 0x3FF
+    mov r10d, eax               # t2
 
-    mov r10d, eax
-    shr r10d, 8
-    mov r11d, edx
-    shl r11d, 2
-    or r10d, r11d
-    mov byte ptr [r12 + rcx + 1], r10b
+    CSUBQ_POS_EAX [rsi + r11*8 + 6]
+    shl rax, 10
+    add rax, 1664
+    imul rax, rax, 20642679
+    shr rax, 36
+    and eax, 0x3FF
+    mov ebx, eax                # t3
 
-    mov r10d, edx
-    shr r10d, 6
-    mov r11d, r8d
-    shl r11d, 4
-    or r10d, r11d
-    mov byte ptr [r12 + rcx + 2], r10b
+    # Pack 4 x 10-bit values (r8d, r9d, r10d, ebx) into 5 bytes at out[5 * group]
+    lea rcx, [r11 + r11*4]      # 5 * group
+    mov byte ptr [rdi + rcx + 0], r8b
 
-    mov r10d, r8d
+    shr r8d, 8
+    mov edx, r9d
+    shl edx, 2
+    or r8d, edx
+    mov byte ptr [rdi + rcx + 1], r8b
+
+    shr r9d, 6
+    mov edx, r10d
+    shl edx, 4
+    or r9d, edx
+    mov byte ptr [rdi + rcx + 2], r9b
+
     shr r10d, 4
-    mov r11d, r9d
-    shl r11d, 6
-    or r10d, r11d
-    mov byte ptr [r12 + rcx + 3], r10b
+    mov edx, ebx
+    shl edx, 6
+    or r10d, edx
+    mov byte ptr [rdi + rcx + 3], r10b
 
-    shr r9d, 2
-    mov byte ptr [r12 + rcx + 4], r9b
+    shr ebx, 2
+    mov byte ptr [rdi + rcx + 4], bl
 
-    inc r14d
+    inc r11d
     jmp .Lcd10_grp
 
 .Lcd10_done:
-    add rsp, 24
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
     pop rbx
     ret
 
@@ -587,6 +755,11 @@ polyvec_pointwise_acc:
 
     mov rdi, r12
     call poly_reduce
+
+    # Zeroize secret intermediate product tmp[256] (prevents A_hat*s_hat stack residue!)
+    mov rdi, rsp
+    mov esi, 512
+    call ct_zeroize
 
     add rsp, 512
     pop r14
